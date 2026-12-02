@@ -1,0 +1,4455 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4"><Meta name="ExplicitAutoJoints">true</Meta><Item class="Model" referent="RBX41"><Properties><string name="Name">EggPetSystem (ungroup me)</string></Properties><Item class="Model" referent="RBX10"><Properties><string name="Name">1 Put in ServerStorage</string></Properties><Item class="ModuleScript" referent="RBX1"><Properties><string name="Name">DataManager</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local DataStoreService = game:GetService("DataStoreService")
+
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local DATASTORE_NAME = "EggPetData_v1"
+local AUTOSAVE_INTERVAL = 60
+local START_MONEY = 0
+
+local store = DataStoreService:GetDataStore(DATASTORE_NAME)
+
+local DataManager = {}
+
+-- Set by PlacementHandler: function(player) return inventory, placed end
+DataManager.SerializeHook = nil
+
+local loaded = {} -- [player] = true once data loaded safely
+local pendingWrites = 0
+
+local function keyFor(userId)
+    return "Player_" .. userId
+end
+
+-- Loads data and creates the money values
+-- MoneyAmount (NumberValue, inside the player) = the real money, can go up to Dc
+-- leaderstats.Money (StringValue) = the short text shown on the leaderboard, like 1.5K
+function DataManager.Load(player)
+    local data
+    local success = false
+
+    for attempt = 1, 3 do
+        local ok, result = pcall(function()
+            return store:GetAsync(keyFor(player.UserId))
+        end)
+
+        if ok then
+            data = result
+            success = true
+            break
+        end
+
+        warn("Data load failed for " .. player.Name .. " (attempt " .. attempt .. "): " .. tostring(result))
+        task.wait(2)
+    end
+
+    if type(data) ~= "table" then
+        data = {}
+    end
+
+    data.Inventory = data.Inventory or {}
+    data.Placed = data.Placed or {}
+
+    local money = Instance.new("NumberValue")
+    money.Name = "MoneyAmount"
+    money.Value = tonumber(data.Money) or START_MONEY
+    money.Parent = player
+
+    local leaderstats = Instance.new("Folder")
+    leaderstats.Name = "leaderstats"
+
+    local display = Instance.new("StringValue")
+    display.Name = "Money"
+    display.Value = NumberFormat.format(money.Value)
+    display.Parent = leaderstats
+
+    money.Changed:Connect(function(value)
+        display.Value = NumberFormat.format(value)
+    end)
+
+    leaderstats.Parent = player
+
+    if success then
+        loaded[player] = true
+    else
+        warn("Saving DISABLED for " .. player.Name .. " (load failed) so old data is not overwritten.")
+    end
+
+    return data
+end
+
+-- Reads everything that must be saved (runs instantly, no waiting)
+function DataManager.Snapshot(player)
+    if not loaded[player] then
+        return nil
+    end
+
+    local money = player:FindFirstChild("MoneyAmount")
+
+    local inventory, placed = {}, {}
+
+    if DataManager.SerializeHook then
+        inventory, placed = DataManager.SerializeHook(player)
+    end
+
+    return {
+        Money = money and money.Value or 0,
+        Inventory = inventory,
+        Placed = placed,
+        PetCapacity = player:GetAttribute("PetCapacity"),
+        SavedAt = os.time(), -- used for offline earnings
+    }
+end
+
+-- Writes a snapshot to the DataStore (waits)
+function DataManager.Write(userId, snapshot)
+    if not snapshot then
+        return false
+    end
+
+    pendingWrites += 1
+
+    local success = false
+
+    for attempt = 1, 3 do
+        local ok, err = pcall(function()
+            store:SetAsync(keyFor(userId), snapshot)
+        end)
+
+        if ok then
+            success = true
+            break
+        end
+
+        warn("Data save failed for " .. userId .. " (attempt " .. attempt .. "): " .. tostring(err))
+        task.wait(2)
+    end
+
+    pendingWrites -= 1
+    return success
+end
+
+function DataManager.Forget(player)
+    loaded[player] = nil
+end
+
+-- AUTOSAVE
+task.spawn(function()
+    while true do
+        task.wait(AUTOSAVE_INTERVAL)
+
+        for _, player in ipairs(Players:GetPlayers()) do
+            local snapshot = DataManager.Snapshot(player)
+
+            if snapshot then
+                task.spawn(DataManager.Write, player.UserId, snapshot)
+            end
+        end
+    end
+end)
+
+-- SAVE EVERYTHING WHEN THE SERVER CLOSES
+game:BindToClose(function()
+    for _, player in ipairs(Players:GetPlayers()) do
+        local snapshot = DataManager.Snapshot(player)
+
+        if snapshot then
+            task.spawn(DataManager.Write, player.UserId, snapshot)
+        end
+    end
+
+    while pendingWrites > 0 do
+        task.wait(0.1)
+    end
+end)
+
+return DataManager
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX2"><Properties><string name="Name">EggConfig</string><ProtectedString name="Source"><![CDATA[local Config = {}
+
+-- Keys must match the Model names in ServerStorage.EggModels
+Config.Eggs = {
+    BasicEgg = {
+        HatchTime = 30, -- seconds
+        Pets = {
+            {Name = "Cat",   Model = "Cat",   Rarity = "Common",   Chance = 60, BaseMoney = 1},
+            {Name = "Dog",   Model = "Dog",   Rarity = "Common",   Chance = 30, BaseMoney = 2},
+            {Name = "Bunny", Model = "Bunny", Rarity = "Uncommon", Chance = 10, BaseMoney = 5},
+        },
+    },
+
+    ForestEgg = {
+        HatchTime = 60,
+        Pets = {
+            {Name = "Deer", Model = "Deer", Rarity = "Uncommon", Chance = 55, BaseMoney = 4},
+            {Name = "Fox",  Model = "Fox",  Rarity = "Rare",     Chance = 35, BaseMoney = 8},
+            {Name = "Owl",  Model = "Owl",  Rarity = "Epic",     Chance = 10, BaseMoney = 20},
+        },
+    },
+
+    -- Only appears on the conveyor during the Golden Rush event
+    GoldenEgg = {
+        HatchTime = 120,
+        Pets = {
+            {Name = "Dragon",  Model = "Dragon",  Rarity = "Legendary", Chance = 50, BaseMoney = 100},
+            {Name = "Phoenix", Model = "Phoenix", Rarity = "Legendary", Chance = 35, BaseMoney = 250},
+            {Name = "Unicorn", Model = "Unicorn", Rarity = "Mythic",    Chance = 15, BaseMoney = 800},
+        },
+    },
+}
+
+-- Random pet sizes. Scale = how big the pet is, MoneyMult = Money/s multiplier
+Config.Sizes = {
+    {Name = "Tiny",   Scale = 0.7, Chance = 30, MoneyMult = 0.5},
+    {Name = "Normal", Scale = 1.0, Chance = 45, MoneyMult = 1},
+    {Name = "Big",    Scale = 1.4, Chance = 20, MoneyMult = 2},
+    {Name = "Huge",   Scale = 1.9, Chance = 5,  MoneyMult = 4},
+}
+
+Config.RarityColors = {
+    Common = Color3.fromRGB(170, 170, 170),
+    Uncommon = Color3.fromRGB(50, 220, 80),
+    Rare = Color3.fromRGB(60, 140, 255),
+    Epic = Color3.fromRGB(170, 70, 255),
+    Legendary = Color3.fromRGB(255, 190, 40),
+    Mythic = Color3.fromRGB(255, 60, 90),
+}
+
+Config.DefaultHatchTime = 30
+
+-- luck makes every entry except the first (most common) one more likely
+function Config.rollWeighted(list, luck)
+    luck = luck or 1
+
+    local total = 0
+
+    for index, entry in ipairs(list) do
+        total += entry.Chance * (index > 1 and luck or 1)
+    end
+
+    local number = math.random() * total
+    local current = 0
+
+    for index, entry in ipairs(list) do
+        current += entry.Chance * (index > 1 and luck or 1)
+
+        if number <= current then
+            return entry
+        end
+    end
+
+    return list[1]
+end
+
+function Config.getHatchTime(eggModelName)
+    local egg = Config.Eggs[eggModelName]
+    return egg and egg.HatchTime or Config.DefaultHatchTime
+end
+
+function Config.formatTime(seconds)
+    seconds = math.max(0, math.ceil(seconds))
+    return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+function Config.displayName(item)
+    if item.Kind == "Pet" and item.SizeName and item.SizeName ~= "Normal" then
+        return item.SizeName .. " " .. item.ItemName
+    end
+    return item.ItemName or "Item"
+end
+
+-- Roll a pet (with random size + Money/s) for an egg
+function Config.rollPet(eggModelName, luck)
+    local egg = Config.Eggs[eggModelName]
+    if not egg then
+        return nil
+    end
+
+    local pet = Config.rollWeighted(egg.Pets, luck)
+    local size = Config.rollWeighted(Config.Sizes, luck)
+
+    return {
+        Kind = "Pet",
+        ModelName = pet.Model,
+        ItemName = pet.Name,
+        Rarity = pet.Rarity,
+        SizeName = size.Name,
+        SizeScale = size.Scale,
+        MoneyPerSecond = math.max(1, math.floor(pet.BaseMoney * size.MoneyMult)),
+    }
+end
+
+return Config
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX3"><Properties><string name="Name">Features</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
+local DataStoreService = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
+
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+
+-- SETTINGS
+local DATASTORE_NAME = "EggPetFeatures_v1"
+local AUTOSAVE_INTERVAL = 60
+local REBIRTH_BASE_COST = 1000000   -- first rebirth costs $1M
+local REBIRTH_COST_GROWTH = 3       -- every rebirth costs 3x more
+local REBIRTH_BONUS = 0.5           -- every rebirth adds +50% Money/s
+local QUESTS_PER_DAY = 3
+
+local EGG_INFO = {
+    BasicEgg = {Name = "Basic Egg", Rarity = "Common"},
+    ForestEgg = {Name = "Forest Egg", Rarity = "Uncommon"},
+    GoldenEgg = {Name = "Golden Egg", Rarity = "Legendary"},
+}
+
+-- DAILY REWARDS (7 day streak, then it starts again)
+-- Money = amount (grows with rebirths), Boost = {"Money" or "Luck", seconds}, Egg = egg model name
+local DAILY = {
+    {Money = 1000},
+    {Money = 2500},
+    {Boost = {"Money", 600}},
+    {Money = 7500},
+    {Boost = {"Luck", 900}},
+    {Egg = "ForestEgg"},
+    {Money = 25000, Boost = {"Luck", 1800}},
+}
+
+-- QUEST POOL (3 random ones are picked every day)
+-- Stat = what counts: Hatch, Buy, Earn, Fuse, Rebirth
+local QUEST_POOL = {
+    {Id = "hatch5", Stat = "Hatch", Goal = 5, Title = "Hatch 5 eggs", Reward = {Money = 2500}},
+    {Id = "hatch15", Stat = "Hatch", Goal = 15, Title = "Hatch 15 eggs", Reward = {Boost = {"Money", 600}}},
+    {Id = "buy3", Stat = "Buy", Goal = 3, Title = "Buy 3 eggs", Reward = {Money = 1500}},
+    {Id = "buy10", Stat = "Buy", Goal = 10, Title = "Buy 10 eggs", Reward = {Boost = {"Luck", 600}}},
+    {Id = "earn50k", Stat = "Earn", Goal = 50000, Title = "Earn $50K", Reward = {Boost = {"Luck", 300}}},
+    {Id = "earn1m", Stat = "Earn", Goal = 1000000, Title = "Earn $1M", Reward = {Money = 100000}},
+    {Id = "fuse1", Stat = "Fuse", Goal = 1, Title = "Fuse pets 1 time", Reward = {Money = 5000}},
+    {Id = "egg1", Stat = "Buy", Goal = 1, Title = "Buy an egg", Reward = {Egg = "BasicEgg"}},
+}
+
+local QUESTS = {}
+
+for _, quest in ipairs(QUEST_POOL) do
+    QUESTS[quest.Id] = quest
+end
+
+-- REMOTES
+local remotes = ReplicatedStorage:FindFirstChild("FeatureRemotes")
+
+if not remotes then
+    remotes = Instance.new("Folder")
+    remotes.Name = "FeatureRemotes"
+    remotes.Parent = ReplicatedStorage
+
+    for _, name in ipairs({"Sfx", "Rebirth", "ClaimDaily", "Fuse"}) do
+        local remote = Instance.new("RemoteEvent")
+        remote.Name = name
+        remote.Parent = remotes
+    end
+end
+
+local store = DataStoreService:GetDataStore(DATASTORE_NAME)
+
+local Features = {}
+Features.Remotes = remotes
+
+local data = {}      -- [player] = table
+local loaded = {}    -- [player] = true when load finished
+local canSave = {}   -- [player] = true when load worked
+local pendingWrites = 0
+local syncQueued = {}
+
+local function defaults()
+    return {
+        Rebirths = 0,
+        MoneyBoostEnd = 0,
+        LuckBoostEnd = 0,
+        DailyStreak = 0,
+        DailyLastClaim = 0,
+        QuestDay = 0,
+        QuestIds = {},
+        QuestProgress = {},
+        QuestClaimed = {},
+        Stats = {},
+    }
+end
+
+local function today()
+    return math.floor(os.time() / 86400)
+end
+
+function Features.get(player)
+    return data[player]
+end
+
+function Features.waitLoaded(player)
+    for _ = 1, 150 do
+        if loaded[player] or not player.Parent then return end
+        task.wait(0.1)
+    end
+end
+
+-- MESSAGES + SOUNDS
+function Features.notify(player, message)
+    local eggRemotes = ReplicatedStorage:FindFirstChild("EggRemotes")
+    local notice = eggRemotes and eggRemotes:FindFirstChild("Notice")
+
+    if notice and player.Parent then
+        notice:FireClient(player, message)
+    end
+end
+
+function Features.notifyAll(message)
+    for _, player in ipairs(Players:GetPlayers()) do
+        Features.notify(player, message)
+    end
+end
+
+function Features.sfx(player, name)
+    if player.Parent then
+        remotes.Sfx:FireClient(player, name)
+    end
+end
+
+function Features.sfxAll(name)
+    remotes.Sfx:FireAllClients(name)
+end
+
+-- MONEY
+function Features.addMoney(player, amount)
+    local money = player:FindFirstChild("MoneyAmount")
+
+    if money then
+        money.Value = math.min(money.Value + amount, NumberFormat.MAX_MONEY)
+    end
+end
+
+-- MULTIPLIERS
+function Features.rebirthMultiplier(player)
+    local d = data[player]
+    return 1 + (d and d.Rebirths or 0) * REBIRTH_BONUS
+end
+
+function Features.incomeMultiplier(player)
+    local multiplier = Features.rebirthMultiplier(player)
+    local d = data[player]
+    local now = os.time()
+
+    if d and d.MoneyBoostEnd > now then
+        multiplier *= 2
+    end
+
+    if (workspace:GetAttribute("MoneyRainEnd") or 0) > now then
+        multiplier *= 2
+    end
+
+    return multiplier
+end
+
+function Features.luckMultiplier(player)
+    local luck = 1
+    local d = data[player]
+    local now = os.time()
+
+    if d and d.LuckBoostEnd > now then
+        luck *= 2
+    end
+
+    if (workspace:GetAttribute("LuckyHourEnd") or 0) > now then
+        luck *= 2
+    end
+
+    return luck
+end
+
+function Features.rebirthCost(player)
+    local d = data[player]
+    return REBIRTH_BASE_COST * (REBIRTH_COST_GROWTH ^ (d and d.Rebirths or 0))
+end
+
+-- REWARDS
+local function scaledMoney(player, amount)
+    local d = data[player]
+    return amount * (1 + (d and d.Rebirths or 0))
+end
+
+local function minutesText(seconds)
+    return math.floor(seconds / 60) .. " min"
+end
+
+local function describeReward(player, reward)
+    local parts = {}
+
+    if reward.Money then
+        table.insert(parts, "$" .. NumberFormat.format(scaledMoney(player, reward.Money)))
+    end
+
+    if reward.Boost then
+        table.insert(parts, "2x " .. reward.Boost[1] .. " boost (" .. minutesText(reward.Boost[2]) .. ")")
+    end
+
+    if reward.Egg then
+        local info = EGG_INFO[reward.Egg]
+        table.insert(parts, (info and info.Name or reward.Egg))
+    end
+
+    return table.concat(parts, " + ")
+end
+
+function Features.addBoost(player, kind, seconds)
+    local d = data[player]
+    if not d then return end
+
+    local key = kind .. "BoostEnd"
+    d[key] = math.max(d[key] or 0, os.time()) + seconds
+
+    Features.sync(player)
+end
+
+local function giveReward(player, reward)
+    if reward.Money then
+        Features.addMoney(player, scaledMoney(player, reward.Money))
+    end
+
+    if reward.Boost then
+        Features.addBoost(player, reward.Boost[1], reward.Boost[2])
+    end
+
+    if reward.Egg then
+        local info = EGG_INFO[reward.Egg] or {Name = reward.Egg, Rarity = "Common"}
+
+        Inventory.giveItem(player, {
+            Kind = "Egg",
+            ModelName = reward.Egg,
+            ItemName = info.Name,
+            Rarity = info.Rarity,
+        })
+    end
+
+    return describeReward(player, reward)
+end
+
+-- QUESTS
+local function ensureQuests(d)
+    local day = today()
+
+    if d.QuestDay == day and #d.QuestIds > 0 then return end
+
+    d.QuestDay = day
+    d.QuestProgress = {}
+    d.QuestClaimed = {}
+    d.QuestIds = {}
+
+    local rng = Random.new(day)
+    local pool = {}
+
+    for _, quest in ipairs(QUEST_POOL) do
+        table.insert(pool, quest.Id)
+    end
+
+    for _ = 1, math.min(QUESTS_PER_DAY, #pool) do
+        local index = rng:NextInteger(1, #pool)
+        table.insert(d.QuestIds, table.remove(pool, index))
+    end
+end
+
+local function questJson(player, d)
+    local list = {}
+
+    for _, id in ipairs(d.QuestIds) do
+        local quest = QUESTS[id]
+
+        if quest then
+            table.insert(list, {
+                Text = quest.Title,
+                Progress = math.floor(math.min(d.QuestProgress[id] or 0, quest.Goal)),
+                Goal = quest.Goal,
+                Done = d.QuestClaimed[id] == true,
+                Reward = describeReward(player, quest.Reward),
+            })
+        end
+    end
+
+    return HttpService:JSONEncode(list)
+end
+
+-- Counts something for the daily quests (Hatch, Buy, Earn, Fuse, Rebirth)
+function Features.report(player, stat, amount)
+    local d = data[player]
+    if not d then return end
+
+    amount = amount or 1
+    d.Stats[stat] = (d.Stats[stat] or 0) + amount
+
+    ensureQuests(d)
+
+    for _, id in ipairs(d.QuestIds) do
+        local quest = QUESTS[id]
+
+        if quest and quest.Stat == stat and not d.QuestClaimed[id] then
+            local progress = (d.QuestProgress[id] or 0) + amount
+            d.QuestProgress[id] = progress
+
+            if progress >= quest.Goal then
+                d.QuestClaimed[id] = true
+
+                local text = giveReward(player, quest.Reward)
+                Features.notify(player, "Quest complete: " .. quest.Title .. "!  Reward: " .. text)
+                Features.sfx(player, "Reward")
+            end
+        end
+    end
+
+    Features.queueSync(player)
+end
+
+-- DAILY REWARD
+local function nextStreak(d)
+    local now = today()
+
+    if d.DailyLastClaim == now - 1 or d.DailyLastClaim == now then
+        return d.DailyStreak + 1
+    end
+
+    return 1
+end
+
+function Features.claimDaily(player)
+    local d = data[player]
+    if not d then return end
+
+    local now = today()
+
+    if d.DailyLastClaim == now then
+        Features.notify(player, "You already claimed today's reward. Come back tomorrow!")
+        return
+    end
+
+    local streak = nextStreak(d)
+    local reward = DAILY[((streak - 1) % #DAILY) + 1]
+
+    d.DailyStreak = streak
+    d.DailyLastClaim = now
+
+    local text = giveReward(player, reward)
+
+    Features.notify(player, "Daily reward (day " .. streak .. "): " .. text)
+    Features.sfx(player, "Reward")
+    Features.sync(player)
+end
+
+-- SYNC (puts everything the GUI needs into player attributes)
+function Features.sync(player)
+    local d = data[player]
+    if not d or not player.Parent then return end
+
+    ensureQuests(d)
+
+    local streak = nextStreak(d)
+    local reward = DAILY[((streak - 1) % #DAILY) + 1]
+
+    player:SetAttribute("Rebirths", d.Rebirths)
+    player:SetAttribute("RebirthMult", Features.rebirthMultiplier(player))
+    player:SetAttribute("RebirthCost", Features.rebirthCost(player))
+    player:SetAttribute("MoneyBoostEnd", d.MoneyBoostEnd)
+    player:SetAttribute("LuckBoostEnd", d.LuckBoostEnd)
+    player:SetAttribute("DailyStreak", d.DailyStreak)
+    player:SetAttribute("DailyLastClaim", d.DailyLastClaim)
+    player:SetAttribute("DailyRewardText", "Day " .. (((streak - 1) % #DAILY) + 1) .. ": " .. describeReward(player, reward))
+    player:SetAttribute("QuestData", questJson(player, d))
+
+    local leaderstats = player:FindFirstChild("leaderstats")
+
+    if leaderstats then
+        local value = leaderstats:FindFirstChild("Rebirths")
+
+        if not value then
+            value = Instance.new("IntValue")
+            value.Name = "Rebirths"
+            value.Parent = leaderstats
+        end
+
+        value.Value = d.Rebirths
+    end
+end
+
+-- Syncs at most once every 2 seconds (used for things that change often, like Earn)
+function Features.queueSync(player)
+    if syncQueued[player] then return end
+    syncQueued[player] = true
+
+    task.delay(2, function()
+        syncQueued[player] = nil
+        Features.sync(player)
+    end)
+end
+
+-- SAVING
+local function snapshot(player)
+    local d = data[player]
+
+    if not d or not canSave[player] then return nil end
+
+    return d
+end
+
+local function write(userId, snap)
+    if not snap then return end
+
+    pendingWrites += 1
+
+    for attempt = 1, 3 do
+        local ok, err = pcall(function()
+            store:SetAsync("Player_" .. userId, snap)
+        end)
+
+        if ok then break end
+
+        warn("Features save failed for " .. userId .. " (attempt " .. attempt .. "): " .. tostring(err))
+        task.wait(2)
+    end
+
+    pendingWrites -= 1
+end
+
+local function load(player)
+    local result
+    local success = false
+
+    for attempt = 1, 3 do
+        local ok, value = pcall(function()
+            return store:GetAsync("Player_" .. player.UserId)
+        end)
+
+        if ok then
+            result = value
+            success = true
+            break
+        end
+
+        warn("Features load failed for " .. player.Name .. " (attempt " .. attempt .. "): " .. tostring(value))
+        task.wait(2)
+    end
+
+    local d = defaults()
+
+    if type(result) == "table" then
+        for key, value in pairs(result) do
+            d[key] = value
+        end
+    end
+
+    d.QuestIds = d.QuestIds or {}
+    d.QuestProgress = d.QuestProgress or {}
+    d.QuestClaimed = d.QuestClaimed or {}
+    d.Stats = d.Stats or {}
+
+    if not player.Parent then return end
+
+    data[player] = d
+    canSave[player] = success or nil
+    loaded[player] = true
+
+    if not success then
+        warn("Features saving DISABLED for " .. player.Name .. " (load failed).")
+    end
+
+    -- leaderstats is created by DataManager a moment later
+    task.spawn(function()
+        player:WaitForChild("leaderstats", 20)
+        Features.sync(player)
+    end)
+
+    Features.sync(player)
+end
+
+Players.PlayerAdded:Connect(function(player)
+    task.spawn(load, player)
+end)
+
+for _, player in ipairs(Players:GetPlayers()) do
+    task.spawn(load, player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    local snap = snapshot(player)
+
+    data[player] = nil
+    loaded[player] = nil
+    canSave[player] = nil
+    syncQueued[player] = nil
+
+    if snap then
+        write(player.UserId, snap)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(AUTOSAVE_INTERVAL)
+
+        for _, player in ipairs(Players:GetPlayers()) do
+            Features.sync(player)
+
+            local snap = snapshot(player)
+
+            if snap then
+                task.spawn(write, player.UserId, snap)
+            end
+        end
+    end
+end)
+
+game:BindToClose(function()
+    for _, player in ipairs(Players:GetPlayers()) do
+        local snap = snapshot(player)
+
+        if snap then
+            task.spawn(write, player.UserId, snap)
+        end
+    end
+
+    while pendingWrites > 0 do
+        task.wait(0.1)
+    end
+end)
+
+return Features
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX4"><Properties><string name="Name">Inventory</string><ProtectedString name="Source"><![CDATA[local ServerStorage = game:GetService("ServerStorage")
+local HttpService = game:GetService("HttpService")
+
+local EggConfig = require(ServerStorage:WaitForChild("EggConfig"))
+local ItemUtil = require(ServerStorage:WaitForChild("ItemUtil"))
+
+local EggModels = ServerStorage:WaitForChild("EggModels")
+
+local TOOL_PET_SIZE = 2 -- how big a pet looks in the hand (times its size)
+
+local Inventory = {}
+
+function Inventory.createTool(item)
+    local model
+
+    if item.Kind == "Pet" then
+        model = ItemUtil.buildPetModel(item)
+
+        local _, size = model:GetBoundingBox()
+        local biggest = math.max(size.X, size.Y, size.Z)
+
+        if biggest > 0 then
+            model:ScaleTo(model:GetScale() * (TOOL_PET_SIZE * (item.SizeScale or 1) / biggest))
+        end
+    else
+        local template = EggModels:FindFirstChild(item.ModelName)
+
+        if not template or not template:IsA("Model") then
+            warn("Missing egg model for tool: " .. tostring(item.ModelName))
+            return nil
+        end
+
+        model = template:Clone()
+    end
+
+    local main = ItemUtil.getMainPart(model)
+
+    if not main then
+        model:Destroy()
+        return nil
+    end
+
+    local tool = Instance.new("Tool")
+    tool.Name = EggConfig.displayName(item)
+    tool.ToolTip = tostring(item.Rarity or "") .. " " .. string.lower(item.Kind or "item")
+    tool.CanBeDropped = false
+    tool.RequiresHandle = true
+
+    local handle = Instance.new("Part")
+    handle.Name = "Handle"
+    handle.Size = Vector3.new(1, 1, 1)
+    handle.Transparency = 1
+    handle.CanCollide = false
+    handle.Massless = true
+    handle.Parent = tool
+
+    model.Name = "ItemModel"
+    model:PivotTo(handle.CFrame)
+
+    for _, object in ipairs(model:GetDescendants()) do
+        if object:IsA("BasePart") and object ~= main then
+            ItemUtil.weldParts(main, object)
+        end
+    end
+
+    ItemUtil.weldParts(handle, main)
+    ItemUtil.prepareParts(model, false)
+    model.Parent = tool
+
+    ItemUtil.writeAttributes(tool, item)
+
+    return tool
+end
+
+function Inventory.giveItem(player, item)
+    if not player.Parent then return end
+
+    item.Uid = item.Uid or HttpService:GenerateGUID(false)
+
+    local backpack = player:FindFirstChildOfClass("Backpack") or player:WaitForChild("Backpack", 5)
+    if not backpack then return end
+
+    local tool = Inventory.createTool(item)
+    if not tool then return end
+
+    tool.Parent = backpack
+
+    -- StarterGear keeps the tool after the player dies
+    local gear = player:FindFirstChild("StarterGear")
+
+    if gear then
+        local copy = Inventory.createTool(item)
+
+        if copy then
+            copy.Parent = gear
+        end
+    end
+end
+
+function Inventory.removeByUid(player, uid)
+    local containers = {}
+
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    if backpack then table.insert(containers, backpack) end
+
+    if player.Character then table.insert(containers, player.Character) end
+
+    local gear = player:FindFirstChild("StarterGear")
+    if gear then table.insert(containers, gear) end
+
+    for _, container in ipairs(containers) do
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Tool") and child:GetAttribute("Uid") == uid then
+                child:Destroy()
+            end
+        end
+    end
+end
+
+function Inventory.findPlaceableTool(player)
+    local character = player.Character
+    local equipped = character and character:FindFirstChildOfClass("Tool")
+
+    if equipped and equipped:GetAttribute("Kind") then
+        return equipped
+    end
+
+    local backpack = player:FindFirstChildOfClass("Backpack")
+
+    if backpack then
+        for _, child in ipairs(backpack:GetChildren()) do
+            if child:IsA("Tool") and child:GetAttribute("Kind") then
+                return child
+            end
+        end
+    end
+
+    return nil
+end
+
+-- All pet tools the player owns (backpack + equipped)
+function Inventory.getPetTools(player)
+    local pets = {}
+
+    local function scan(container)
+        if not container then return end
+
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Tool") and child:GetAttribute("Kind") == "Pet" then
+                table.insert(pets, child)
+            end
+        end
+    end
+
+    scan(player:FindFirstChildOfClass("Backpack"))
+    scan(player.Character)
+
+    return pets
+end
+
+return Inventory
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX5"><Properties><string name="Name">ItemUtil</string><ProtectedString name="Source"><![CDATA[local ServerStorage = game:GetService("ServerStorage")
+local TweenService = game:GetService("TweenService")
+
+local EggConfig = require(ServerStorage:WaitForChild("EggConfig"))
+
+local EggModels = ServerStorage:WaitForChild("EggModels")
+local BillboardTemplate = ServerStorage:WaitForChild("BillboardTemplate")
+
+local ItemUtil = {}
+
+local KEYS = {
+    "Kind", "ModelName", "ItemName", "Rarity",
+    "SizeName", "SizeScale", "MoneyPerSecond", "Remaining", "Uid",
+}
+
+function ItemUtil.getMainPart(model)
+    return model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+function ItemUtil.weldParts(part0, part1)
+    local weld = Instance.new("Weld")
+    weld.Part0 = part0
+    weld.Part1 = part1
+    weld.C0 = part0.CFrame:ToObjectSpace(part1.CFrame)
+    weld.Parent = part1
+    return weld
+end
+
+function ItemUtil.prepareParts(model, anchored)
+    for _, object in ipairs(model:GetDescendants()) do
+        if object:IsA("BasePart") then
+            object.Anchored = anchored
+            object.CanCollide = false
+            object.CanTouch = false
+            object.Massless = not anchored
+        end
+    end
+end
+
+function ItemUtil.readAttributes(instance)
+    local item = {}
+    for _, key in ipairs(KEYS) do
+        item[key] = instance:GetAttribute(key)
+    end
+    return item
+end
+
+function ItemUtil.writeAttributes(instance, item)
+    for _, key in ipairs(KEYS) do
+        instance:SetAttribute(key, item[key])
+    end
+end
+
+-- Smoothly scales a model (waits until finished)
+function ItemUtil.tweenScale(model, targetScale, duration, style, direction)
+    local value = Instance.new("NumberValue")
+    value.Value = model:GetScale()
+
+    local connection = value:GetPropertyChangedSignal("Value"):Connect(function()
+        if model.Parent then
+            model:ScaleTo(math.max(value.Value, 0.01))
+        end
+    end)
+
+    local tween = TweenService:Create(
+        value,
+        TweenInfo.new(duration, style, direction),
+        {Value = targetScale}
+    )
+
+    tween:Play()
+    tween.Completed:Wait()
+
+    connection:Disconnect()
+    value:Destroy()
+end
+
+-- Copies NameLabel, RarityLabel and TimerLabel from your BillboardTemplate
+function ItemUtil.addBillboard(model, nameText, rarityText, rarity, timerText)
+    local source = BillboardTemplate:FindFirstChildWhichIsA("BillboardGui")
+    local main = ItemUtil.getMainPart(model)
+
+    if not source or not main then
+        return nil
+    end
+
+    local billboard = source:Clone()
+    local _, size = model:GetBoundingBox()
+
+    billboard.StudsOffset = Vector3.new(0, size.Y / 2 + 1.5, 0)
+    billboard.Adornee = main
+    billboard.Parent = main
+
+    local nameLabel = billboard:FindFirstChild("NameLabel", true)
+    local rarityLabel = billboard:FindFirstChild("RarityLabel", true)
+    local timerLabel = billboard:FindFirstChild("TimerLabel", true)
+
+    if nameLabel then
+        nameLabel.Text = nameText
+    end
+
+    if rarityLabel then
+        rarityLabel.Text = rarityText
+        rarityLabel.TextColor3 = EggConfig.RarityColors[rarity] or Color3.new(1, 1, 1)
+    end
+
+    if timerLabel then
+        if timerText then
+            timerLabel.Visible = true
+            timerLabel.Text = timerText
+        else
+            timerLabel.Visible = false
+        end
+    end
+
+    return billboard, timerLabel
+end
+
+function ItemUtil.buildPetModel(item)
+    local folder = ServerStorage:FindFirstChild("PetModels")
+    local template = folder and folder:FindFirstChild(item.ModelName)
+    local model
+
+    if template and template:IsA("Model") then
+        model = template:Clone()
+    else
+        -- placeholder ball if you have no pet model yet
+        model = Instance.new("Model")
+
+        local body = Instance.new("Part")
+        body.Name = "Body"
+        body.Shape = Enum.PartType.Ball
+        body.Size = Vector3.new(2, 2, 2)
+        body.Material = Enum.Material.SmoothPlastic
+        body.Color = EggConfig.RarityColors[item.Rarity] or Color3.new(1, 1, 1)
+        body.Parent = model
+
+        model.PrimaryPart = body
+    end
+
+    model.Name = item.ItemName or "Pet"
+    return model
+end
+
+function ItemUtil.createPlacedModel(item)
+    local model
+
+    if item.Kind == "Pet" then
+        model = ItemUtil.buildPetModel(item)
+        model:ScaleTo(item.SizeScale or 1)
+    else
+        local template = EggModels:FindFirstChild(item.ModelName)
+
+        if not template or not template:IsA("Model") then
+            warn("Missing egg model: " .. tostring(item.ModelName))
+            return nil
+        end
+
+        model = template:Clone()
+    end
+
+    if not ItemUtil.getMainPart(model) then
+        model:Destroy()
+        return nil
+    end
+
+    ItemUtil.prepareParts(model, true)
+    return model
+end
+
+-- Puts the model on top of the placement part at a local X/Z offset
+function ItemUtil.positionOnPlacement(model, placement, localX, localZ)
+    model:PivotTo(placement.CFrame * CFrame.new(localX or 0, 0, localZ or 0))
+
+    local boxCFrame, boxSize = model:GetBoundingBox()
+    local topOfPlacement = placement.Position.Y + placement.Size.Y / 2
+    local bottomOfModel = boxCFrame.Position.Y - boxSize.Y / 2
+
+    model:PivotTo(model:GetPivot() + Vector3.new(0, topOfPlacement - bottomOfModel, 0))
+end
+
+return ItemUtil
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX6"><Properties><string name="Name">Mutations</string><ProtectedString name="Source"><![CDATA[-- Rare pet mutations. Chance is in percent (before luck), Mult = Money/s multiplier
+local Mutations = {}
+
+Mutations.List = {
+    {Name = "Golden", Chance = 8, Mult = 2},
+    {Name = "Rainbow", Chance = 2, Mult = 5},
+    {Name = "Shiny", Chance = 0.5, Mult = 10},
+}
+
+function Mutations.isMega(name)
+    return string.sub(name or "", 1, 5) == "Mega "
+end
+
+-- Rolls the rarest first. Luck makes every chance bigger.
+function Mutations.roll(luck)
+    luck = luck or 1
+
+    for index = #Mutations.List, 1, -1 do
+        local mutation = Mutations.List[index]
+
+        if math.random() * 100 < mutation.Chance * luck then
+            return mutation
+        end
+    end
+
+    return nil
+end
+
+-- Changes the pet item (name + Money/s). Returns the mutation or nil.
+function Mutations.apply(item, luck)
+    local mutation = Mutations.roll(luck)
+
+    if not mutation then return nil end
+
+    item.ItemName = mutation.Name .. " " .. item.ItemName
+    item.MoneyPerSecond = math.max(1, math.floor((item.MoneyPerSecond or 1) * mutation.Mult))
+
+    return mutation
+end
+
+return Mutations
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX7"><Properties><string name="Name">PetActions</string><ProtectedString name="Source"><![CDATA[local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+
+local EggConfig = require(ServerStorage:WaitForChild("EggConfig"))
+local ItemUtil = require(ServerStorage:WaitForChild("ItemUtil"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+local Service = require(ServerStorage:WaitForChild("PlacementService"))
+local Capacity = require(ServerStorage:WaitForChild("PetCapacity"))
+local Features = require(ServerStorage:WaitForChild("Features"))
+local Mutations = require(ServerStorage:WaitForChild("Mutations"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local HATCH_SHAKE_TIME = 1.5
+local REVEAL_TIME = 3
+
+local Actions = {}
+local animated = Service.Animated
+
+-- Pet pops out above the egg's spot for a few seconds
+local function revealPet(base, placement, petItem, localX, localZ)
+    local model = ItemUtil.createPlacedModel(petItem)
+    if not model then return end
+
+    ItemUtil.positionOnPlacement(model, placement, localX, localZ)
+
+    local target = model:GetScale()
+
+    ItemUtil.addBillboard(
+        model,
+        EggConfig.displayName(petItem),
+        petItem.Rarity .. "  |  $" .. NumberFormat.format(petItem.MoneyPerSecond or 0) .. "/s",
+        petItem.Rarity,
+        nil
+    )
+
+    model:ScaleTo(target * 0.05)
+    model.Parent = base
+
+    ItemUtil.tweenScale(model, target, 0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+
+    local pivot = model:GetPivot()
+    local started = os.clock()
+
+    while os.clock() - started < REVEAL_TIME and model.Parent do
+        local t = os.clock()
+        model:PivotTo(pivot * CFrame.new(0, math.sin(t * 3) * 0.3 + 0.3, 0) * CFrame.Angles(0, t * 2, 0))
+        task.wait()
+    end
+
+    if model.Parent then
+        ItemUtil.tweenScale(model, target * 0.05, 0.3, Enum.EasingStyle.Back, Enum.EasingDirection.In)
+        model:Destroy()
+    end
+end
+
+function Actions.hatchEgg(player, model)
+    local state = animated[model]
+
+    if not state or state.Kind ~= "Egg" or not state.Ready or state.Locked then return end
+    if model:GetAttribute("OwnerUserId") ~= player.UserId then return end
+
+    local luck = Features.luckMultiplier(player)
+    local petItem = EggConfig.rollPet(model:GetAttribute("ModelName"), luck)
+
+    if not petItem then
+        warn("No pet config for egg: " .. tostring(model:GetAttribute("ModelName")))
+        return
+    end
+
+    state.Locked = true
+
+    for _, object in ipairs(model:GetDescendants()) do
+        if object:IsA("ProximityPrompt") then
+            object:Destroy()
+        end
+    end
+
+    local base = Service.getBaseOf(model)
+    local placement = state.Placement
+    local pivot = state.Base
+    local localX, localZ = state.X, state.Z
+
+    -- shake faster and harder
+    local started = os.clock()
+
+    while os.clock() - started < HATCH_SHAKE_TIME and model.Parent do
+        local alpha = (os.clock() - started) / HATCH_SHAKE_TIME
+        local angle = math.sin(os.clock() * 40) * math.rad(8 + 25 * alpha)
+        model:PivotTo(pivot * CFrame.Angles(0, 0, angle))
+        task.wait()
+    end
+
+    if not model.Parent then return end
+
+    -- pop
+    ItemUtil.tweenScale(model, model:GetScale() * 1.5, 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+    animated[model] = nil
+    model:Destroy()
+
+    -- rare mutation (Golden / Rainbow / Shiny) gives a much higher Money/s
+    local mutation = Mutations.apply(petItem, luck)
+
+    petItem.Uid = HttpService:GenerateGUID(false)
+    Inventory.giveItem(player, petItem)
+
+    Features.report(player, "Hatch", 1)
+    Features.sfx(player, "Hatch")
+
+    if mutation then
+        Features.notify(player, "WOW! You hatched a " .. EggConfig.displayName(petItem) .. "! (x" .. mutation.Mult .. " Money/s)")
+    elseif petItem.Rarity == "Legendary" or petItem.Rarity == "Mythic" then
+        Features.notify(player, "AMAZING! You hatched a " .. petItem.Rarity .. " " .. EggConfig.displayName(petItem) .. "!")
+    end
+
+    if base then
+        revealPet(base, placement, petItem, localX, localZ)
+    end
+end
+
+-- Hatch every ready egg the player has placed
+function Actions.hatchAll(player)
+    local ready = {}
+
+    for model, state in pairs(animated) do
+        if state.Kind == "Egg" and state.Ready and not state.Locked
+            and model:GetAttribute("OwnerUserId") == player.UserId then
+            table.insert(ready, model)
+        end
+    end
+
+    for _, model in ipairs(ready) do
+        task.spawn(Actions.hatchEgg, player, model)
+    end
+end
+
+-- Returns every placed pet to the player's inventory
+function Actions.unequipAll(player)
+    local pets = {}
+
+    for model, state in pairs(animated) do
+        if state.Kind == "Pet" and not state.Locked
+            and model:GetAttribute("OwnerUserId") == player.UserId then
+            table.insert(pets, model)
+        end
+    end
+
+    for _, model in ipairs(pets) do
+        local item = ItemUtil.readAttributes(model)
+
+        animated[model] = nil
+        model:Destroy()
+
+        Inventory.giveItem(player, item)
+    end
+
+    Capacity.updateCount(player)
+end
+
+-- Puts the highest Money/s pets on the placement parts (random spots), up to the pet capacity
+function Actions.equipBest(player)
+    Actions.unequipAll(player)
+
+    local base = Service.getPlayerBase(player)
+    local slots = base and Service.SlotsByBase[base]
+
+    if not slots then return end
+
+    local pets = Inventory.getPetTools(player)
+
+    table.sort(pets, function(a, b)
+        return (a:GetAttribute("MoneyPerSecond") or 0) > (b:GetAttribute("MoneyPerSecond") or 0)
+    end)
+
+    local index = 1
+
+    for _, slot in ipairs(slots) do
+        while Service.countOnPlacement(slot) < Service.MAX_PER_PLACEMENT do
+            if not Capacity.hasRoom(player) then
+                Capacity.updateCount(player)
+                return
+            end
+
+            local tool = pets[index]
+
+            if not tool then
+                Capacity.updateCount(player)
+                return
+            end
+
+            index += 1
+
+            local item = ItemUtil.readAttributes(tool)
+            local localX = (math.random() * 2 - 1) * (slot.Size.X / 2)
+            local localZ = (math.random() * 2 - 1) * (slot.Size.Z / 2)
+
+            local model = Service.placeItemOnSlot(base, slot, item, player.UserId, true, localX, localZ)
+
+            if model and item.Uid then
+                Inventory.removeByUid(player, item.Uid)
+            end
+        end
+    end
+
+    Capacity.updateCount(player)
+end
+
+return Actions
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX8"><Properties><string name="Name">PetCapacity</string><ProtectedString name="Source"><![CDATA[local ServerStorage = game:GetService("ServerStorage")
+
+local Service = require(ServerStorage:WaitForChild("PlacementService"))
+
+-- SETTINGS
+local START_CAPACITY = 3
+local MAX_CAPACITY = 15
+local BASE_UPGRADE_COST = 500
+local COST_GROWTH = 1.8
+
+local Capacity = {}
+Capacity.START = START_CAPACITY
+Capacity.MAX = MAX_CAPACITY
+
+function Capacity.get(player)
+    return player:GetAttribute("PetCapacity") or START_CAPACITY
+end
+
+-- How many pets the player has placed right now
+function Capacity.count(player)
+    local count = 0
+
+    for model, state in pairs(Service.Animated) do
+        if state.Kind == "Pet" and model:GetAttribute("OwnerUserId") == player.UserId then
+            count += 1
+        end
+    end
+
+    return count
+end
+
+function Capacity.hasRoom(player)
+    return Capacity.count(player) < Capacity.get(player)
+end
+
+-- Updates the PlacedPets number that the GUI shows (example 1/3)
+function Capacity.updateCount(player)
+    player:SetAttribute("PlacedPets", Capacity.count(player))
+end
+
+-- Cost to go from the given capacity to the next one
+function Capacity.upgradeCost(capacity)
+    return math.floor(BASE_UPGRADE_COST * COST_GROWTH ^ (capacity - START_CAPACITY))
+end
+
+return Capacity
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX9"><Properties><string name="Name">PlacementService</string><ProtectedString name="Source"><![CDATA[local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local EggConfig = require(ServerStorage:WaitForChild("EggConfig"))
+local ItemUtil = require(ServerStorage:WaitForChild("ItemUtil"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local BasesFolder = workspace:WaitForChild("Bases")
+
+-- SETTINGS
+local PLACEMENT_PART_NAME = "Pet&EggPlacement"
+local MAX_PER_PLACEMENT = 8 -- how many eggs/pets fit on one placement part
+local HATCH_HOLD_TIME = 1
+
+local Service = {}
+Service.Animated = {}     -- [placed model] = state
+Service.SlotsByBase = {}  -- [base] = {placement parts}
+Service.PLACEMENT_PART_NAME = PLACEMENT_PART_NAME
+Service.MAX_PER_PLACEMENT = MAX_PER_PLACEMENT
+
+local animated = Service.Animated
+
+function Service.nameMatches(instance, wanted)
+    local cleaned = (instance.Name:gsub("%s+", "")):lower()
+    local target = (wanted:gsub("%s+", "")):lower()
+    return cleaned == target
+end
+
+function Service.getBaseOf(instance)
+    local current = instance
+
+    while current and current.Parent ~= BasesFolder do
+        current = current.Parent
+    end
+
+    return current
+end
+
+function Service.getPlayerBase(player)
+    local baseName = player:GetAttribute("BaseName")
+    return baseName and BasesFolder:FindFirstChild(baseName)
+end
+
+function Service.countOnPlacement(placement)
+    local count = 0
+
+    for _, state in pairs(animated) do
+        if state.Placement == placement then
+            count += 1
+        end
+    end
+
+    return count
+end
+
+function Service.markReady(model, state)
+    if state.Ready then return end
+    state.Ready = true
+
+    if state.TimerLabel then
+        state.TimerLabel.Text = "READY!"
+    end
+
+    local main = ItemUtil.getMainPart(model)
+
+    if main and not main:FindFirstChild("HatchPrompt") then
+        local prompt = Instance.new("ProximityPrompt")
+        prompt.Name = "HatchPrompt"
+        prompt.ActionText = "Hatch"
+        prompt.ObjectText = model:GetAttribute("ItemName") or "Egg"
+        prompt.HoldDuration = HATCH_HOLD_TIME
+        prompt.MaxActivationDistance = 12
+        prompt.RequiresLineOfSight = false
+        prompt.Parent = main
+    end
+end
+
+-- Lists the Pet&EggPlacement parts of a base
+function Service.setupSlots(base)
+    local slots = {}
+    Service.SlotsByBase[base] = slots
+
+    for _, object in ipairs(base:GetDescendants()) do
+        if object:IsA("BasePart") and Service.nameMatches(object, PLACEMENT_PART_NAME) then
+            table.insert(slots, object)
+            object:SetAttribute("SlotIndex", #slots)
+        end
+    end
+end
+
+-- Places an egg or pet anywhere on a placement part (localX/localZ = offset from its center)
+function Service.placeItemOnSlot(base, placement, item, ownerUserId, animate, localX, localZ)
+    local model = ItemUtil.createPlacedModel(item)
+    if not model then return nil end
+
+    if item.Kind == "Egg" and not item.Remaining then
+        item.Remaining = EggConfig.getHatchTime(item.ModelName)
+    end
+
+    -- keep the item fully inside the part
+    local _, size = model:GetBoundingBox()
+    local radius = math.max(size.X, size.Z) / 2
+    local rangeX = math.max(0, placement.Size.X / 2 - radius)
+    local rangeZ = math.max(0, placement.Size.Z / 2 - radius)
+
+    localX = math.clamp(localX or 0, -rangeX, rangeX)
+    localZ = math.clamp(localZ or 0, -rangeZ, rangeZ)
+
+    ItemUtil.positionOnPlacement(model, placement, localX, localZ)
+
+    ItemUtil.writeAttributes(model, item)
+    model:SetAttribute("PlacedItem", true)
+    model:SetAttribute("OwnerUserId", ownerUserId)
+    model:SetAttribute("SlotIndex", placement:GetAttribute("SlotIndex"))
+
+    local state = {
+        Kind = item.Kind,
+        Base = model:GetPivot(),
+        Phase = math.random() * math.pi * 2,
+        Placement = placement,
+        HatchTime = EggConfig.getHatchTime(item.ModelName),
+        Ready = false,
+        Locked = false,
+        X = localX,
+        Z = localZ,
+    }
+
+    if item.Kind == "Egg" then
+        local _, timerLabel = ItemUtil.addBillboard(
+            model, item.ItemName, item.Rarity, item.Rarity,
+            EggConfig.formatTime(item.Remaining)
+        )
+        state.TimerLabel = timerLabel
+    else
+        ItemUtil.addBillboard(
+            model,
+            EggConfig.displayName(item),
+            item.Rarity .. "  |  $" .. NumberFormat.format(item.MoneyPerSecond or 0) .. "/s",
+            item.Rarity,
+            nil
+        )
+
+        -- wandering setup: pets roam around inside the placement part
+        state.RangeX = rangeX
+        state.RangeZ = rangeZ
+        state.TargetX = localX
+        state.TargetZ = localZ
+        state.Yaw = 0
+        state.Speed = 3
+        state.Moving = false
+        state.NextMove = os.clock() + 1 + math.random() * 2
+        state.HomeY = model:GetPivot().Position.Y
+    end
+
+    model.Parent = base
+    animated[model] = state
+
+    if item.Kind == "Egg" and item.Remaining <= 0 then
+        Service.markReady(model, state)
+    end
+
+    -- pop-in animation
+    if animate then
+        local target = model:GetScale()
+        model:ScaleTo(target * 0.1)
+        state.Locked = true
+
+        task.spawn(function()
+            ItemUtil.tweenScale(model, target, 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+            state.Locked = false
+        end)
+    end
+
+    return model
+end
+
+-- Called when the player clicks the placement part while holding an egg/pet tool
+function Service.placeFromTool(player, placement, localX, localZ)
+    local base = Service.getBaseOf(placement)
+    if not base or base:GetAttribute("OwnerUserId") ~= player.UserId then return end
+
+    if Service.countOnPlacement(placement) >= MAX_PER_PLACEMENT then return end
+
+    local tool = Inventory.findPlaceableTool(player)
+    if not tool then return end
+
+    local item = ItemUtil.readAttributes(tool)
+    local model = Service.placeItemOnSlot(base, placement, item, player.UserId, true, localX, localZ)
+
+    if not model then return end
+
+    if item.Uid then
+        Inventory.removeByUid(player, item.Uid)
+    else
+        tool:Destroy()
+    end
+end
+
+-- SAVING
+function Service.serialize(player)
+    local inventory, placed = {}, {}
+
+    local function scan(container)
+        if not container then return end
+
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Tool") and child:GetAttribute("Kind") then
+                local item = ItemUtil.readAttributes(child)
+
+                if item.Uid then
+                    table.insert(inventory, item)
+                end
+            end
+        end
+    end
+
+    scan(player:FindFirstChildOfClass("Backpack"))
+    scan(player.Character)
+
+    for model, state in pairs(animated) do
+        if model:GetAttribute("OwnerUserId") == player.UserId then
+            local item = ItemUtil.readAttributes(model)
+            item.Slot = model:GetAttribute("SlotIndex")
+            item.LX = state.X
+            item.LZ = state.Z
+            table.insert(placed, item)
+        end
+    end
+
+    return inventory, placed
+end
+
+function Service.restore(player, data)
+    local base = Service.getPlayerBase(player)
+
+    for _, record in ipairs(data.Placed) do
+        local slots = base and Service.SlotsByBase[base]
+        local slot = slots and slots[record.Slot]
+
+        if slot and Service.countOnPlacement(slot) < MAX_PER_PLACEMENT then
+            Service.placeItemOnSlot(base, slot, record, player.UserId, false, record.LX, record.LZ)
+        else
+            Inventory.giveItem(player, record)
+        end
+    end
+
+    for _, record in ipairs(data.Inventory) do
+        Inventory.giveItem(player, record)
+    end
+end
+
+-- Removes everything a leaving player had placed
+function Service.cleanup(player)
+    for model in pairs(animated) do
+        if model:GetAttribute("OwnerUserId") == player.UserId then
+            animated[model] = nil
+            model:Destroy()
+        end
+    end
+end
+
+return Service
+]]></ProtectedString></Properties></Item></Item><Item class="Model" referent="RBX20"><Properties><string name="Name">2 Put in ServerScriptService</string></Properties><Item class="Script" referent="RBX11"><Properties><string name="Name">EggCarryHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local ItemUtil = require(ServerStorage:WaitForChild("ItemUtil"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+local Service = require(ServerStorage:WaitForChild("PlacementService"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+local Features = require(ServerStorage:WaitForChild("Features"))
+
+local BasesFolder = workspace:WaitForChild("Bases")
+local EggsFolder = workspace:WaitForChild("Eggs")
+
+-- SETTINGS
+local COLLECT_PART_NAME = "CollectPart"
+local CARRY_OFFSET = CFrame.new(0, 0, -3)
+local CARRY_ANIMATION_ID = "" -- paste your carry animation here, example: "rbxassetid://1234567890"
+local PICKUP_HOLD_TIME = 3    -- seconds to hold to pick up a DROPPED egg (free)
+local DROPPED_LIFETIME = 90   -- a dropped egg disappears after this many seconds
+local DROP_DISTANCE = 4       -- how far in front of the player the egg is dropped
+
+-- REMOTES (the client scripts DropGui and NoticeGui use these)
+local remotes = Instance.new("Folder")
+remotes.Name = "EggRemotes"
+remotes.Parent = ReplicatedStorage
+
+local DropEgg = Instance.new("RemoteEvent")
+DropEgg.Name = "DropEgg"
+DropEgg.Parent = remotes
+
+local Notice = Instance.new("RemoteEvent")
+Notice.Name = "Notice"
+Notice.Parent = remotes
+
+local carrying = {}    -- [player] = {Egg, Weld, BaseC0}
+local carryTracks = {} -- [player] = AnimationTrack
+local lastDrop = {}    -- [player] = time
+
+local function notify(player, message)
+    Notice:FireClient(player, message)
+end
+
+local function playCarryAnimation(player)
+    if CARRY_ANIMATION_ID == "" then return end
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+
+    if not animator then return end
+
+    local animation = Instance.new("Animation")
+    animation.AnimationId = CARRY_ANIMATION_ID
+
+    local track = animator:LoadAnimation(animation)
+    track.Priority = Enum.AnimationPriority.Action
+    track.Looped = true
+    track:Play(0.2)
+
+    carryTracks[player] = track
+end
+
+local function stopCarryAnimation(player)
+    local track = carryTracks[player]
+
+    if track then
+        track:Stop(0.2)
+        track:Destroy()
+        carryTracks[player] = nil
+    end
+end
+
+-- Removes the carried egg completely
+local function clearCarrying(player)
+    local data = carrying[player]
+
+    if data and data.Egg then
+        data.Egg:Destroy()
+    end
+
+    carrying[player] = nil
+    player:SetAttribute("CarryingEgg", nil)
+    stopCarryAnimation(player)
+end
+
+-- Takes an egg (from the conveyor after buying it, or a dropped one) and carries it
+-- Returns true when the player is now carrying it
+local function pickUpEgg(player, egg)
+    if carrying[player] then return false end
+
+    -- a carried egg can not be taken, but a dropped one can
+    if egg:GetAttribute("Carried") and not egg:GetAttribute("Dropped") then return false end
+
+    if not player:GetAttribute("BaseName") then return false end
+
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    if not root or not humanoid or humanoid.Health <= 0 then return false end
+
+    local main = ItemUtil.getMainPart(egg)
+    if not main then return false end
+
+    -- claim it right away (nobody else can take it, the conveyor stops moving it)
+    egg:SetAttribute("Carried", true)
+    egg:SetAttribute("Dropped", false)
+    player:SetAttribute("CarryingEgg", egg:GetAttribute("EggName") or "Egg")
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("ProximityPrompt") then
+            object:Destroy()
+        elseif object.Name == "PriceLabel" and object:IsA("GuiObject") then
+            object.Visible = false
+        end
+    end
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("BasePart") and object ~= main then
+            ItemUtil.weldParts(main, object)
+        end
+    end
+
+    egg:PivotTo(root.CFrame * CARRY_OFFSET)
+    local carryWeld = ItemUtil.weldParts(root, main)
+
+    egg.Parent = character
+    ItemUtil.prepareParts(egg, false)
+
+    carrying[player] = {
+        Egg = egg,
+        Weld = carryWeld,
+        BaseC0 = carryWeld.C0,
+    }
+
+    playCarryAnimation(player)
+
+    return true
+end
+
+-- BUYING (eggs on the conveyor cost money)
+local function buyEgg(player, egg)
+    if egg:GetAttribute("Carried") then return end
+
+    if carrying[player] then
+        notify(player, "You are already carrying an egg!")
+        return
+    end
+
+    local price = egg:GetAttribute("Price") or 0
+    local money = player:FindFirstChild("MoneyAmount")
+
+    if not money then return end
+
+    if money.Value < price then
+        notify(player, "Not enough money! You need $" .. NumberFormat.format(price))
+        return
+    end
+
+    if pickUpEgg(player, egg) then
+        money.Value -= price
+        Features.report(player, "Buy", 1)
+        Features.sfx(player, "Buy")
+        notify(player, "Bought " .. (egg:GetAttribute("EggName") or "Egg")
+            .. " for $" .. NumberFormat.format(price) .. "! Carry it to your base.")
+    end
+end
+
+-- DROPPING
+local function findGround(root, character)
+    local ignore = {character, EggsFolder}
+
+    for _, offset in ipairs({CFrame.new(0, 0, -DROP_DISTANCE), CFrame.new(0, 0, 0)}) do
+        local origin = (root.CFrame * offset).Position + Vector3.new(0, 3, 0)
+        local ray = Ray.new(origin, Vector3.new(0, -40, 0))
+        local hit, position = workspace:FindPartOnRayWithIgnoreList(ray, ignore)
+
+        if hit then
+            return position
+        end
+    end
+
+    return root.Position - Vector3.new(0, 3, 0)
+end
+
+local function addDroppedPrompt(egg)
+    local main = ItemUtil.getMainPart(egg)
+    if not main then return end
+
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.Name = "PickupPrompt"
+    prompt.ActionText = "Pick Up"
+    prompt.ObjectText = (egg:GetAttribute("EggName") or "Egg") .. " (dropped)"
+    prompt.HoldDuration = PICKUP_HOLD_TIME
+    prompt.MaxActivationDistance = 10
+    prompt.RequiresLineOfSight = false
+    prompt.KeyboardKeyCode = Enum.KeyCode.E
+    prompt.Parent = main
+end
+
+local function dropEgg(player)
+    local data = carrying[player]
+    if not data then return end
+
+    local egg = data.Egg
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+
+    if not root or not egg or not egg.Parent then
+        clearCarrying(player)
+        return
+    end
+
+    local position = findGround(root, character)
+
+    carrying[player] = nil
+    player:SetAttribute("CarryingEgg", nil)
+    stopCarryAnimation(player)
+
+    -- let go of the player
+    if data.Weld then
+        data.Weld:Destroy()
+    end
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("Weld") then
+            object:Destroy()
+        end
+    end
+
+    egg.Parent = EggsFolder
+    ItemUtil.prepareParts(egg, true)
+
+    -- put the egg on the ground
+    egg:PivotTo(CFrame.new(position))
+    local boxCFrame, boxSize = egg:GetBoundingBox()
+    local bottom = boxCFrame.Position.Y - boxSize.Y / 2
+    egg:PivotTo(egg:GetPivot() + Vector3.new(0, position.Y - bottom, 0))
+
+    Features.sfx(player, "Drop")
+
+    local dropId = (egg:GetAttribute("DropId") or 0) + 1
+    egg:SetAttribute("DropId", dropId)
+    egg:SetAttribute("Dropped", true)
+
+    task.spawn(function()
+        -- little hop when it lands
+        local base = egg:GetPivot()
+        local started = os.clock()
+
+        while egg.Parent and egg:GetAttribute("DropId") == dropId do
+            local alpha = (os.clock() - started) / 0.4
+
+            if alpha >= 1 then break end
+
+            egg:PivotTo(base * CFrame.new(0, math.sin(alpha * math.pi) * 2, 0))
+            task.wait()
+        end
+
+        if not egg.Parent or egg:GetAttribute("DropId") ~= dropId or not egg:GetAttribute("Dropped") then
+            return
+        end
+
+        egg:PivotTo(base)
+        addDroppedPrompt(egg)
+    end)
+
+    -- a dropped egg that nobody takes disappears
+    task.delay(DROPPED_LIFETIME, function()
+        if egg.Parent and egg:GetAttribute("Dropped") and egg:GetAttribute("DropId") == dropId then
+            egg:Destroy()
+        end
+    end)
+end
+
+DropEgg.OnServerEvent:Connect(function(player)
+    local now = os.clock()
+
+    if lastDrop[player] and now - lastDrop[player] < 0.5 then return end
+    lastDrop[player] = now
+
+    dropEgg(player)
+end)
+
+-- COLLECT (touch CollectPart on your own base to turn the egg into a Tool)
+local function setupCollectPart(base, collectPart)
+    collectPart.Touched:Connect(function(hit)
+        local player = Players:GetPlayerFromCharacter(hit.Parent)
+        if not player then return end
+
+        if base:GetAttribute("OwnerUserId") ~= player.UserId then return end
+
+        local data = carrying[player]
+        if not data then return end
+
+        local egg = data.Egg
+
+        local item = {
+            Kind = "Egg",
+            ModelName = egg:GetAttribute("ModelName"),
+            ItemName = egg:GetAttribute("EggName") or "Egg",
+            Rarity = egg:GetAttribute("Rarity") or "Common",
+        }
+
+        clearCarrying(player)
+        Inventory.giveItem(player, item)
+    end)
+end
+
+local function setupBase(base)
+    for _, object in ipairs(base:GetDescendants()) do
+        if object:IsA("BasePart") and Service.nameMatches(object, COLLECT_PART_NAME) then
+            setupCollectPart(base, object)
+        end
+    end
+end
+
+for _, base in ipairs(BasesFolder:GetChildren()) do
+    setupBase(base)
+end
+
+BasesFolder.ChildAdded:Connect(setupBase)
+
+-- PROMPTS: BuyPrompt = conveyor egg (costs money), PickupPrompt = dropped egg (free)
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+    if prompt.Name ~= "BuyPrompt" and prompt.Name ~= "PickupPrompt" then return end
+
+    local egg = prompt.Parent
+
+    while egg and egg.Parent ~= EggsFolder do
+        egg = egg.Parent
+    end
+
+    if not egg or not egg:IsA("Model") then return end
+
+    if prompt.Name == "BuyPrompt" then
+        buyEgg(player, egg)
+
+    elseif egg:GetAttribute("Dropped") then
+        if carrying[player] then
+            notify(player, "You are already carrying an egg!")
+        else
+            pickUpEgg(player, egg)
+        end
+    end
+end)
+
+-- PLAYERS: drop the egg when the player dies, remove it when they leave
+local function trackPlayer(player)
+    local function onCharacter(character)
+        local humanoid = character:WaitForChild("Humanoid", 10)
+
+        if humanoid then
+            humanoid.Died:Connect(function()
+                dropEgg(player)
+            end)
+        end
+    end
+
+    player.CharacterAdded:Connect(onCharacter)
+
+    if player.Character then
+        task.spawn(onCharacter, player.Character)
+    end
+
+    player.CharacterRemoving:Connect(function()
+        clearCarrying(player)
+    end)
+end
+
+Players.PlayerAdded:Connect(trackPlayer)
+
+for _, player in ipairs(Players:GetPlayers()) do
+    trackPlayer(player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    clearCarrying(player)
+    lastDrop[player] = nil
+end)
+
+-- carried egg bobs and spins
+task.spawn(function()
+    while true do
+        task.wait(0.05)
+
+        local t = os.clock()
+
+        for _, data in pairs(carrying) do
+            if data.Weld and data.Weld.Parent then
+                data.Weld.C0 = data.BaseC0
+                    * CFrame.new(0, math.sin(t * 4) * 0.25, 0)
+                    * CFrame.Angles(0, t * 2, 0)
+            end
+        end
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX12"><Properties><string name="Name">EggConveyor</string><ProtectedString name="Source"><![CDATA[local TweenService = game:GetService("TweenService")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+-- OBJECTS
+local Part1 = workspace:WaitForChild("Part1")
+local Part2 = workspace:WaitForChild("Part2")
+local EggsFolder = workspace:WaitForChild("Eggs")
+
+local EggModels = ServerStorage:WaitForChild("EggModels")
+local BillboardTemplate = ServerStorage:WaitForChild("BillboardTemplate")
+
+-- SETTINGS
+local SPAWN_DELAY = 2
+local TRAVEL_TIME = 24
+local BILLBOARD_HEIGHT = 1.5
+local BUY_HOLD_TIME = 3 -- seconds the player holds the prompt to buy the egg
+
+-- EGG CONFIGURATION (Price = what the player pays to carry it)
+local Eggs = {
+    -- only spawns during the Golden Rush event (see EventHandler)
+    {
+        Name = "Golden Egg",
+        Model = "GoldenEgg",
+        Rarity = "Legendary",
+        Chance = 0,
+        RushChance = 30,
+        Price = 5000,
+        Color = Color3.fromRGB(255, 190, 40)
+    },
+
+    {
+        Name = "Basic Egg",
+        Model = "BasicEgg",
+        Rarity = "Common",
+        Chance = 50,
+        Price = 100,
+        Color = Color3.fromRGB(170,170,170)
+    },
+
+    {
+        Name = "Forest Egg",
+        Model = "ForestEgg",
+        Rarity = "Uncommon",
+        Chance = 25,
+        Price = 250,
+        Color = Color3.fromRGB(50,220,80)
+    }
+}
+
+-- GOLDEN EGG MODEL (made from your BasicEgg model, only if you did not make a GoldenEgg model yourself)
+if not EggModels:FindFirstChild("GoldenEgg") then
+    local basic = EggModels:FindFirstChild("BasicEgg")
+
+    if basic then
+        local golden = basic:Clone()
+        golden.Name = "GoldenEgg"
+
+        for _, object in ipairs(golden:GetDescendants()) do
+            if object:IsA("BasePart") then
+                object.Color = Color3.fromRGB(255, 200, 40)
+                object.Material = Enum.Material.Neon
+            end
+        end
+
+        golden.Parent = EggModels
+    end
+end
+
+-- RANDOM EGG
+local function chanceOf(data)
+    if data.RushChance and (workspace:GetAttribute("GoldenRushEnd") or 0) > os.time() then
+        return data.RushChance
+    end
+
+    return data.Chance
+end
+
+local function getRandomEgg()
+    local number = math.random() * 100
+    local currentChance = 0
+
+    for _, data in ipairs(Eggs) do
+        currentChance += chanceOf(data)
+
+        if number <= currentChance then
+            return data
+        end
+    end
+
+    return Eggs[2]
+end
+
+-- ADD BILLBOARD ABOVE EGG
+local function addBillboard(egg, data)
+
+    local billboardSource =
+    BillboardTemplate:FindFirstChildWhichIsA("BillboardGui")
+
+    if not billboardSource then
+        warn("BillboardGui missing from BillboardTemplate!")
+        return
+    end
+
+    local billboard = billboardSource:Clone()
+
+    local _, size = egg:GetBoundingBox()
+
+    billboard.Adornee = nil
+    billboard.StudsOffset = Vector3.new(
+    0,
+    size.Y / 2 + BILLBOARD_HEIGHT,
+    0
+    )
+
+    local mainPart = egg.PrimaryPart
+    or egg:FindFirstChildWhichIsA("BasePart", true)
+
+    if not mainPart then
+        warn("Egg model has no BasePart!")
+        billboard:Destroy()
+        return
+    end
+
+    billboard.Adornee = mainPart
+    billboard.Parent = mainPart
+
+    local nameLabel = billboard:FindFirstChild("NameLabel", true)
+    local rarityLabel = billboard:FindFirstChild("RarityLabel", true)
+    local timerLabel = billboard:FindFirstChild("TimerLabel", true)
+    local priceLabel = billboard:FindFirstChild("PriceLabel", true) -- optional, add it to your BillboardTemplate
+
+    if nameLabel then
+        nameLabel.Text = data.Name
+    end
+
+    if rarityLabel then
+        rarityLabel.Text = data.Rarity
+        rarityLabel.TextColor3 = data.Color
+    end
+
+    -- timer only shows once the egg is placed on a Pet&EggPlacement part
+    if timerLabel then
+        timerLabel.Visible = false
+    end
+
+    if priceLabel then
+        priceLabel.Text = "$" .. NumberFormat.format(data.Price)
+    end
+end
+
+-- ADD BUY PROMPT (hold to buy, the money is taken by EggCarryHandler)
+local function addBuyPrompt(egg, data)
+    local mainPart = egg.PrimaryPart
+    or egg:FindFirstChildWhichIsA("BasePart", true)
+
+    if not mainPart then
+        return
+    end
+
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.Name = "BuyPrompt"
+    prompt.ActionText = "Buy"
+    prompt.ObjectText = data.Name .. "  -  $" .. NumberFormat.format(data.Price)
+    prompt.HoldDuration = BUY_HOLD_TIME
+    prompt.MaxActivationDistance = 10
+    prompt.RequiresLineOfSight = false
+    prompt.KeyboardKeyCode = Enum.KeyCode.E
+    prompt.Parent = mainPart
+end
+
+-- SPAWN EGG
+local function spawnEgg()
+
+    local data = getRandomEgg()
+
+    local template = EggModels:FindFirstChild(data.Model)
+
+    if not template or not template:IsA("Model") then
+        warn("Missing egg model: " .. data.Model)
+        return
+    end
+
+    local egg = template:Clone()
+    egg.Parent = EggsFolder
+
+    for _, object in ipairs(egg:GetDescendants()) do
+        if object:IsA("BasePart") then
+            object.Anchored = true
+            object.CanCollide = false
+        end
+    end
+
+    -- Attributes
+    egg:SetAttribute("EggName", data.Name)
+    egg:SetAttribute("Rarity", data.Rarity)
+    egg:SetAttribute("SpawnChance", data.Chance)
+    egg:SetAttribute("ModelName", data.Model)
+    egg:SetAttribute("Price", data.Price)
+    egg:SetAttribute("Carried", false)
+
+    egg:PivotTo(Part1.CFrame)
+
+    addBillboard(egg, data)
+    addBuyPrompt(egg, data)
+
+    -- Movement
+    local movement = Instance.new("CFrameValue")
+    movement.Value = Part1.CFrame
+
+    local connection =
+    movement:GetPropertyChangedSignal("Value"):Connect(function()
+        -- stop moving the egg once a player bought it
+        if egg.Parent and not egg:GetAttribute("Carried") then
+            egg:PivotTo(movement.Value)
+        end
+    end)
+
+    local tween = TweenService:Create(
+    movement,
+    TweenInfo.new(
+    TRAVEL_TIME,
+    Enum.EasingStyle.Linear
+    ),
+    {Value = Part2.CFrame}
+    )
+
+    tween:Play()
+
+    print(data.Name .. " spawned! Rarity: " .. data.Rarity .. "  Price: " .. data.Price)
+
+    tween.Completed:Connect(function()
+        connection:Disconnect()
+        movement:Destroy()
+
+        -- only remove the egg if nobody bought it
+        if not egg:GetAttribute("Carried") then
+            egg:Destroy()
+        end
+    end)
+end
+
+-- MAIN LOOP
+while true do
+    spawnEgg()
+    task.wait(SPAWN_DELAY)
+end
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX13"><Properties><string name="Name">EventHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+
+local Features = require(ServerStorage:WaitForChild("Features"))
+
+-- SETTINGS
+local FIRST_EVENT_DELAY = 120         -- seconds after the server starts
+local MIN_WAIT, MAX_WAIT = 480, 720   -- seconds between events (8 - 12 minutes)
+
+-- Each event sets a time (server time) in workspace, other scripts read it:
+--   LuckyHourEnd  -> Features.luckMultiplier (luck x2 for everybody)
+--   MoneyRainEnd  -> Features.incomeMultiplier (Money/s x2 for everybody)
+--   GoldenRushEnd -> EggConveyor (Golden Eggs appear on the conveyor)
+local EVENTS = {
+    {Attribute = "LuckyHourEnd", Seconds = 300, Message = "LUCKY HOUR! Luck x2 for everybody for 5 minutes!"},
+    {Attribute = "MoneyRainEnd", Seconds = 180, Message = "MONEY RAIN! Money/s x2 for everybody for 3 minutes!"},
+    {Attribute = "GoldenRushEnd", Seconds = 120, Message = "GOLDEN RUSH! Golden Eggs are on the conveyor for 2 minutes!"},
+}
+
+local function isActive()
+    local now = os.time()
+
+    for _, event in ipairs(EVENTS) do
+        if (workspace:GetAttribute(event.Attribute) or 0) > now then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function startEvent(event)
+    workspace:SetAttribute(event.Attribute, os.time() + event.Seconds)
+
+    Features.notifyAll(event.Message)
+    Features.sfxAll("Event")
+end
+
+task.wait(FIRST_EVENT_DELAY)
+
+while true do
+    if #Players:GetPlayers() > 0 and not isActive() then
+        startEvent(EVENTS[math.random(1, #EVENTS)])
+    end
+
+    task.wait(math.random(MIN_WAIT, MAX_WAIT))
+end
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX14"><Properties><string name="Name">FusionHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+
+local Features = require(ServerStorage:WaitForChild("Features"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+local ItemUtil = require(ServerStorage:WaitForChild("ItemUtil"))
+local Mutations = require(ServerStorage:WaitForChild("Mutations"))
+local EggConfig = require(ServerStorage:WaitForChild("EggConfig"))
+
+-- SETTINGS
+local PETS_NEEDED = 3        -- same pets needed to fuse
+local MONEY_BONUS = 1.3      -- the Mega pet earns (sum of the pets) x this
+local SIZE_BONUS = 1.25      -- the Mega pet is this much bigger
+local MAX_SIZE = 2.8
+
+local remote = Features.Remotes:WaitForChild("Fuse")
+local lastUse = {}
+
+remote.OnServerEvent:Connect(function(player)
+    local now = os.clock()
+
+    if lastUse[player] and now - lastUse[player] < 1 then return end
+    lastUse[player] = now
+
+    local character = player.Character
+    local held = character and character:FindFirstChildOfClass("Tool")
+
+    if not held or held:GetAttribute("Kind") ~= "Pet" then
+        Features.notify(player, "Hold the pet you want to fuse!")
+        return
+    end
+
+    local name = held:GetAttribute("ItemName")
+
+    if Mutations.isMega(name) then
+        Features.notify(player, "Mega pets can not be fused again.")
+        return
+    end
+
+    -- the held pet + other pets with the same name
+    local chosen = {held}
+
+    for _, tool in ipairs(Inventory.getPetTools(player)) do
+        if #chosen >= PETS_NEEDED then break end
+
+        if tool ~= held and tool:GetAttribute("ItemName") == name then
+            table.insert(chosen, tool)
+        end
+    end
+
+    if #chosen < PETS_NEEDED then
+        Features.notify(player, "You need " .. PETS_NEEDED .. " " .. tostring(name) .. " pets to fuse (you have " .. #chosen .. ").")
+        return
+    end
+
+    local total = 0
+    local biggest = 1
+    local items = {}
+
+    for _, tool in ipairs(chosen) do
+        local item = ItemUtil.readAttributes(tool)
+        table.insert(items, item)
+
+        total += item.MoneyPerSecond or 0
+        biggest = math.max(biggest, item.SizeScale or 1)
+    end
+
+    local first = items[1]
+
+    local mega = {
+        Kind = "Pet",
+        ModelName = first.ModelName,
+        ItemName = "Mega " .. name,
+        Rarity = first.Rarity,
+        SizeName = "Normal",
+        SizeScale = math.min(biggest * SIZE_BONUS, MAX_SIZE),
+        MoneyPerSecond = math.max(1, math.floor(total * MONEY_BONUS)),
+    }
+
+    for _, item in ipairs(items) do
+        if item.Uid then
+            Inventory.removeByUid(player, item.Uid)
+        end
+    end
+
+    Inventory.giveItem(player, mega)
+
+    Features.report(player, "Fuse", 1)
+    Features.sfx(player, "Reward")
+    Features.notify(player, "FUSED! You got a " .. EggConfig.displayName(mega) .. "!")
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    lastUse[player] = nil
+end)
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX15"><Properties><string name="Name">LeaderboardHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local DataStoreService = game:GetService("DataStoreService")
+
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+-- SETTINGS
+local STORE_NAME = "TopIncome_v1"
+local UPDATE_INTERVAL = 60
+local ENTRIES = 20
+local MAX_VALUE = 9e15
+
+-- YOUR BOARD (build it in Workspace):
+--   a Part with a SurfaceGui, inside it a ScrollingFrame named LeaderboardList
+--   (optional) a hidden TextLabel named LeaderboardRowTemplate inside LeaderboardList
+local list
+local template
+
+for _ = 1, 40 do
+    list = workspace:FindFirstChild("LeaderboardList", true)
+    if list then break end
+    task.wait(0.5)
+end
+
+if not list then
+    warn("LeaderboardHandler: no LeaderboardList found in Workspace, the leaderboard is turned off.")
+    return
+end
+
+template = list:FindFirstChild("LeaderboardRowTemplate")
+
+if template then
+    template.Visible = false
+end
+
+if not list:FindFirstChildOfClass("UIListLayout") then
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 3)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = list
+end
+
+local store = DataStoreService:GetOrderedDataStore(STORE_NAME)
+local nameCache = {}
+local lastWritten = {}
+
+local function nameOf(userId)
+    if nameCache[userId] then return nameCache[userId] end
+
+    local ok, result = pcall(function()
+        return Players:GetNameFromUserIdAsync(userId)
+    end)
+
+    nameCache[userId] = ok and result or ("Player " .. userId)
+    return nameCache[userId]
+end
+
+local function makeRow(text, order)
+    local row
+
+    if template then
+        row = template:Clone()
+        row.Visible = true
+    else
+        row = Instance.new("TextLabel")
+        row.Size = UDim2.new(1, -8, 0, 36)
+        row.BackgroundColor3 = Color3.fromRGB(30, 32, 48)
+        row.BackgroundTransparency = 0.2
+        row.Font = Enum.Font.GothamBold
+        row.TextScaled = true
+        row.TextColor3 = Color3.new(1, 1, 1)
+    end
+
+    row.Name = "BoardRow"
+    row.LayoutOrder = order
+    row:SetAttribute("BoardRow", true)
+
+    if row:IsA("TextLabel") then
+        row.Text = text
+    else
+        local label = row:FindFirstChildWhichIsA("TextLabel", true)
+
+        if label then
+            label.Text = text
+        end
+    end
+
+    row.Parent = list
+end
+
+local function update()
+    -- save the players' current Money/s (only when it is higher than before)
+    for _, player in ipairs(Players:GetPlayers()) do
+        local income = player:GetAttribute("IncomePerSecond") or 0
+        local value = math.floor(math.min(income, MAX_VALUE))
+
+        if value > 0 and value > (lastWritten[player] or 0) then
+            local ok = pcall(function()
+                store:UpdateAsync(tostring(player.UserId), function(old)
+                    if not old or value > old then
+                        return value
+                    end
+
+                    return old
+                end)
+            end)
+
+            if ok then
+                lastWritten[player] = value
+            end
+        end
+    end
+
+    local ok, page = pcall(function()
+        return store:GetSortedAsync(false, ENTRIES):GetCurrentPage()
+    end)
+
+    if not ok then
+        warn("LeaderboardHandler: could not read the leaderboard (is API access on in Game Settings?)")
+        return
+    end
+
+    for _, child in ipairs(list:GetChildren()) do
+        if child:GetAttribute("BoardRow") then
+            child:Destroy()
+        end
+    end
+
+    for rank, entry in ipairs(page) do
+        local userId = tonumber(entry.key)
+
+        if userId then
+            makeRow(string.format("#%d  %s  -  $%s/s", rank, nameOf(userId), NumberFormat.format(entry.value)), rank)
+        end
+    end
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    lastWritten[player] = nil
+end)
+
+while true do
+    update()
+    task.wait(UPDATE_INTERVAL)
+end
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX16"><Properties><string name="Name">PlacementHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local EggConfig = require(ServerStorage:WaitForChild("EggConfig"))
+local DataManager = require(ServerStorage:WaitForChild("DataManager"))
+local Inventory = require(ServerStorage:WaitForChild("Inventory"))
+local Service = require(ServerStorage:WaitForChild("PlacementService"))
+local Actions = require(ServerStorage:WaitForChild("PetActions"))
+local Capacity = require(ServerStorage:WaitForChild("PetCapacity"))
+local Features = require(ServerStorage:WaitForChild("Features"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local BasesFolder = workspace:WaitForChild("Bases")
+local animated = Service.Animated
+
+-- SETTINGS
+local MAX_PLACE_DISTANCE = 100         -- how far from the click spot the player can be
+local OFFLINE_CAP_SECONDS = 8 * 3600   -- max offline time that earns money (8 hours)
+local OFFLINE_RATE = 1                 -- 1 = full Money/s while offline, 0.5 = half
+local MAX_MONEY = NumberFormat.MAX_MONEY -- money stops at 999Dc
+
+-- Adds money (never above MAX_MONEY)
+local function addMoney(player, amount)
+    local money = player:FindFirstChild("MoneyAmount")
+
+    if money then
+        money.Value = math.min(money.Value + amount, MAX_MONEY)
+    end
+end
+
+-- REMOTES
+local remotes = Instance.new("Folder")
+remotes.Name = "PetRemotes"
+remotes.Parent = ReplicatedStorage
+
+local OfflineEarnings = Instance.new("RemoteEvent")
+OfflineEarnings.Name = "OfflineEarnings"
+OfflineEarnings.Parent = remotes
+
+local lastUse = {} -- [remote name][player] = time
+
+local function allowed(name, player, cooldown)
+    lastUse[name] = lastUse[name] or {}
+
+    local now = os.clock()
+    local last = lastUse[name][player]
+
+    if last and now - last < cooldown then
+        return false
+    end
+
+    lastUse[name][player] = now
+    return true
+end
+
+local function makeRemote(name, cooldown, callback)
+    local remote = Instance.new("RemoteEvent")
+    remote.Name = name
+    remote.Parent = remotes
+
+    remote.OnServerEvent:Connect(function(player, ...)
+        if allowed(name, player, cooldown) then
+            callback(player, ...)
+        end
+    end)
+end
+
+-- GUI buttons
+makeRemote("EquipBest", 0.75, function(player)
+    Actions.equipBest(player)
+    Capacity.updateCount(player)
+end)
+
+makeRemote("UnequipAll", 0.75, function(player)
+    Actions.unequipAll(player)
+    Capacity.updateCount(player)
+end)
+
+makeRemote("HatchAll", 0.75, Actions.hatchAll)
+
+-- Shows the player why something could not be placed (needs the NoticeLabel from NoticeGui, and also prints to Output)
+local function refuse(player, message)
+    warn("[Placement] " .. player.Name .. ": " .. message)
+
+    local eggRemotes = ReplicatedStorage:FindFirstChild("EggRemotes")
+    local notice = eggRemotes and eggRemotes:FindFirstChild("Notice")
+
+    if notice then
+        notice:FireClient(player, message)
+    end
+end
+
+-- Click on a Pet&EggPlacement part while holding an egg/pet tool
+makeRemote("PlaceItem", 0.25, function(player, placement, worldPosition)
+    if typeof(placement) ~= "Instance" or not placement:IsA("BasePart") then return end
+    if typeof(worldPosition) ~= "Vector3" then return end
+    if not Service.nameMatches(placement, Service.PLACEMENT_PART_NAME) then return end
+
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+
+    if not root then return end
+
+    if (root.Position - worldPosition).Magnitude > MAX_PLACE_DISTANCE then
+        refuse(player, "Too far away from the placement.")
+        return
+    end
+
+    local base = Service.getBaseOf(placement)
+
+    if not base then
+        refuse(player, "This Pet&EggPlacement is not inside the Bases folder.")
+        return
+    end
+
+    if base:GetAttribute("OwnerUserId") ~= player.UserId then
+        refuse(player, "This is not your base.")
+        return
+    end
+
+    local tool = Inventory.findPlaceableTool(player)
+
+    if not tool then
+        refuse(player, "Hold an egg or pet to place it.")
+        return
+    end
+
+    -- pets can only be placed while there is room (example 3/3 = full)
+    if tool:GetAttribute("Kind") == "Pet" and not Capacity.hasRoom(player) then
+        refuse(player, "Your pet slots are full! Upgrade your base.")
+        return
+    end
+
+    if Service.countOnPlacement(placement) >= Service.MAX_PER_PLACEMENT then
+        refuse(player, "This placement is full.")
+        return
+    end
+
+    local localPosition = placement.CFrame:PointToObjectSpace(worldPosition)
+    Service.placeFromTool(player, placement, localPosition.X, localPosition.Z)
+
+    -- if the tool is still there, nothing was placed
+    if tool.Parent then
+        refuse(player, "Could not place it. Check that the egg/pet model exists in ServerStorage > EggModels.")
+    end
+
+    Capacity.updateCount(player)
+end)
+
+-- SLOTS
+for _, base in ipairs(BasesFolder:GetChildren()) do
+    Service.setupSlots(base)
+end
+
+BasesFolder.ChildAdded:Connect(Service.setupSlots)
+
+-- HATCH PROMPT (hold on a ready egg)
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+    if prompt.Name ~= "HatchPrompt" then return end
+
+    local model = prompt.Parent
+
+    while model and not animated[model] do
+        model = model.Parent
+    end
+
+    if model then
+        Actions.hatchEgg(player, model)
+    end
+end)
+
+-- SAVING
+DataManager.SerializeHook = Service.serialize
+
+-- Gives money for the time the player was away
+local function giveOfflineEarnings(player, data)
+    if not data.SavedAt then return end
+
+    local income = 0
+
+    for _, record in ipairs(data.Placed) do
+        if record.Kind == "Pet" then
+            income += record.MoneyPerSecond or 0
+        end
+    end
+
+    local elapsed = math.clamp(os.time() - data.SavedAt, 0, OFFLINE_CAP_SECONDS)
+    Features.waitLoaded(player)
+
+    local earned = math.floor(income * Features.rebirthMultiplier(player) * elapsed * OFFLINE_RATE)
+
+    if earned <= 0 then return end
+
+    addMoney(player, earned)
+
+    task.wait(2) -- let the GUI load first
+
+    if player.Parent then
+        OfflineEarnings:FireClient(player, earned, elapsed)
+    end
+end
+
+local function onPlayerAdded(player)
+    task.spawn(function()
+        local data = DataManager.Load(player)
+
+        player:SetAttribute("PetCapacity", data.PetCapacity or Capacity.START)
+
+        local waited = 0
+
+        while player.Parent and not player:GetAttribute("BaseName") and waited < 15 do
+            task.wait(0.25)
+            waited += 0.25
+        end
+
+        if not player.Parent then return end
+
+        Service.restore(player, data)
+        Capacity.updateCount(player)
+
+        giveOfflineEarnings(player, data)
+    end)
+end
+
+Players.PlayerAdded:Connect(onPlayerAdded)
+
+for _, player in ipairs(Players:GetPlayers()) do
+    onPlayerAdded(player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    local snapshot = DataManager.Snapshot(player)
+
+    Service.cleanup(player)
+    DataManager.Forget(player)
+
+    for _, store in pairs(lastUse) do
+        store[player] = nil
+    end
+
+    if snapshot then
+        DataManager.Write(player.UserId, snapshot)
+    end
+end)
+
+-- EVERY SECOND: egg timers + Money/s
+task.spawn(function()
+    while true do
+        task.wait(1)
+
+        local totals = {}
+
+        for model, state in pairs(animated) do
+            if model.Parent then
+                if state.Kind == "Egg" and not state.Ready then
+                    local remaining = (model:GetAttribute("Remaining") or 0) - 1
+                    model:SetAttribute("Remaining", remaining)
+
+                    if state.TimerLabel then
+                        state.TimerLabel.Text = EggConfig.formatTime(remaining)
+                    end
+
+                    if remaining <= 0 then
+                        Service.markReady(model, state)
+                    end
+
+                elseif state.Kind == "Pet" then
+                    local userId = model:GetAttribute("OwnerUserId")
+                    totals[userId] = (totals[userId] or 0) + (model:GetAttribute("MoneyPerSecond") or 0)
+                end
+            end
+        end
+
+        for _, player in ipairs(Players:GetPlayers()) do
+            -- rebirths, money boosts and Money Rain multiply the income
+            local income = (totals[player.UserId] or 0) * Features.incomeMultiplier(player)
+            player:SetAttribute("IncomePerSecond", income)
+
+            if income > 0 then
+                addMoney(player, income)
+                Features.report(player, "Earn", income)
+            end
+        end
+    end
+end)
+
+-- ANIMATION LOOP: eggs wobble, pets wander around their placement part
+local STEP = 0.05
+
+task.spawn(function()
+    while true do
+        task.wait(STEP)
+
+        local t = os.clock()
+
+        for model, state in pairs(animated) do
+            if model.Parent and not state.Locked then
+
+                if state.Kind == "Pet" then
+                    local placement = state.Placement
+
+                    if state.Moving then
+                        local dx = state.TargetX - state.X
+                        local dz = state.TargetZ - state.Z
+                        local dist = math.sqrt(dx * dx + dz * dz)
+                        local step = state.Speed * STEP
+
+                        if dist <= step then
+                            state.X = state.TargetX
+                            state.Z = state.TargetZ
+                            state.Moving = false
+                            state.NextMove = t + 1 + math.random() * 3
+                        else
+                            state.X += dx / dist * step
+                            state.Z += dz / dist * step
+                            state.Yaw = math.atan2(-dx, -dz)
+                        end
+
+                    elseif t >= state.NextMove then
+                        state.TargetX = (math.random() * 2 - 1) * state.RangeX
+                        state.TargetZ = (math.random() * 2 - 1) * state.RangeZ
+                        state.Moving = true
+                    end
+
+                    local bob
+                    if state.Moving then
+                        bob = math.abs(math.sin(t * 8 + state.Phase)) * 0.3
+                    else
+                        bob = math.sin(t * 2 + state.Phase) * 0.1
+                    end
+
+                    local pos = placement.CFrame:PointToWorldSpace(Vector3.new(state.X, 0, state.Z))
+
+                    model:PivotTo(
+                        CFrame.new(pos.X, state.HomeY + bob, pos.Z)
+                        * placement.CFrame.Rotation
+                        * CFrame.Angles(0, state.Yaw, 0)
+                    )
+
+                elseif state.Ready then
+                    local hop = math.abs(math.sin(t * 5 + state.Phase)) * 0.6
+                    model:PivotTo(state.Base * CFrame.new(0, hop, 0) * CFrame.Angles(0, 0, math.sin(t * 10) * 0.15))
+
+                else
+                    local remaining = model:GetAttribute("Remaining") or state.HatchTime
+                    local intensity = 1 - math.clamp(remaining / state.HatchTime, 0, 1)
+                    local speed = 3 + intensity * 9
+                    local angle = math.sin(t * speed + state.Phase) * math.rad(2 + intensity * 10)
+                    model:PivotTo(state.Base * CFrame.Angles(0, 0, angle))
+                end
+            end
+        end
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX17"><Properties><string name="Name">RebirthHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Features = require(ServerStorage:WaitForChild("Features"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local remote = Features.Remotes:WaitForChild("Rebirth")
+local lastUse = {}
+
+remote.OnServerEvent:Connect(function(player)
+    local now = os.clock()
+
+    if lastUse[player] and now - lastUse[player] < 2 then return end
+    lastUse[player] = now
+
+    local d = Features.get(player)
+    local money = player:FindFirstChild("MoneyAmount")
+
+    if not d or not money then return end
+
+    local cost = Features.rebirthCost(player)
+
+    if money.Value < cost then
+        Features.notify(player, "You need $" .. NumberFormat.format(cost) .. " to rebirth!")
+        return
+    end
+
+    -- money resets, pets and base upgrades stay
+    money.Value = 0
+    d.Rebirths += 1
+
+    Features.sync(player)
+    Features.report(player, "Rebirth", 1)
+    Features.sfx(player, "Rebirth")
+
+    Features.notifyAll(player.Name .. " rebirthed! (Rebirth " .. d.Rebirths .. ")")
+    Features.notify(player, "REBIRTH! Your Money/s is now x" .. Features.rebirthMultiplier(player))
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    lastUse[player] = nil
+end)
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX18"><Properties><string name="Name">RewardsHandler</string><ProtectedString name="Source"><![CDATA[local ServerStorage = game:GetService("ServerStorage")
+local Players = game:GetService("Players")
+
+local Features = require(ServerStorage:WaitForChild("Features"))
+
+local remote = Features.Remotes:WaitForChild("ClaimDaily")
+local lastUse = {}
+
+remote.OnServerEvent:Connect(function(player)
+    local now = os.clock()
+
+    if lastUse[player] and now - lastUse[player] < 1 then return end
+    lastUse[player] = now
+
+    Features.claimDaily(player)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    lastUse[player] = nil
+end)
+]]></ProtectedString></Properties></Item><Item class="Script" referent="RBX19"><Properties><string name="Name">UpgradeHandler</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ServerStorage = game:GetService("ServerStorage")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local Capacity = require(ServerStorage:WaitForChild("PetCapacity"))
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local BasesFolder = workspace:WaitForChild("Bases")
+
+-- SETTINGS
+local UPGRADE_PART_NAME = "UpgradePart"
+local UPGRADE_LABEL_NAME = "UpgradeLabel"  -- your own TextLabel inside the UpgradePart (optional)
+local AUTO_CREATE = true                   -- true = make a simple label / ClickDetector if you did not add your own
+local FLASH_PART = true                    -- green/red flash on the part when clicked
+
+local labels = {} -- [base] = TextLabel
+local busy = {}
+
+local function getOwner(base)
+    local userId = base:GetAttribute("OwnerUserId")
+    return userId and Players:GetPlayerByUserId(userId)
+end
+
+-- Label text, example:
+--   Upgrade Pet Capacity
+--   3/3 → 3/4
+--   $500
+local function refreshLabel(base)
+    local label = labels[base]
+    if not label then return end
+
+    local owner = getOwner(base)
+
+    if not owner then
+        label.Text = "Unclaimed Base"
+        return
+    end
+
+    local capacity = Capacity.get(owner)
+    local placed = owner:GetAttribute("PlacedPets") or 0
+
+    if capacity >= Capacity.MAX then
+        label.Text = "Pet Capacity MAX\n" .. placed .. "/" .. capacity
+    else
+        label.Text = "Upgrade Pet Capacity\n"
+            .. placed .. "/" .. capacity .. " → " .. placed .. "/" .. (capacity + 1)
+            .. "\n$" .. NumberFormat.format(Capacity.upgradeCost(capacity))
+    end
+end
+
+local function flashPart(part, color)
+    if not FLASH_PART or busy[part] then return end
+    busy[part] = true
+
+    local original = part.Color
+
+    TweenService:Create(part, TweenInfo.new(0.1), {Color = color}):Play()
+    task.wait(0.15)
+    TweenService:Create(part, TweenInfo.new(0.25), {Color = original}):Play()
+    task.wait(0.25)
+
+    busy[part] = nil
+end
+
+-- Simple sign above the part (only used when you did not add your own UpgradeLabel)
+local function createLabel(part)
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "UpgradeBillboard"
+    billboard.Size = UDim2.new(0, 260, 0, 110)
+    billboard.StudsOffset = Vector3.new(0, part.Size.Y / 2 + 3.5, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Adornee = part
+    billboard.Parent = part
+
+    local label = Instance.new("TextLabel")
+    label.Name = UPGRADE_LABEL_NAME
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
+    label.BackgroundTransparency = 0.25
+    label.Font = Enum.Font.GothamBold
+    label.TextScaled = true
+    label.TextColor3 = Color3.fromRGB(255, 220, 90)
+    label.Parent = billboard
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 14)
+    corner.Parent = label
+
+    return label
+end
+
+local function setupUpgradePart(base, part)
+    -- ClickDetector: yours, or an automatic one
+    local detector = part:FindFirstChildWhichIsA("ClickDetector", true)
+
+    if not detector then
+        if AUTO_CREATE then
+            detector = Instance.new("ClickDetector")
+            detector.MaxActivationDistance = 25
+            detector.Parent = part
+        else
+            warn("UpgradeHandler: add a ClickDetector inside " .. part:GetFullName())
+            return
+        end
+    end
+
+    -- Label: yours (named UpgradeLabel), or an automatic one
+    local label = part:FindFirstChild(UPGRADE_LABEL_NAME, true)
+
+    if not (label and (label:IsA("TextLabel") or label:IsA("TextButton"))) then
+        label = AUTO_CREATE and createLabel(part) or nil
+    end
+
+    if label then
+        labels[base] = label
+    end
+
+    detector.MouseClick:Connect(function(player)
+        if base:GetAttribute("OwnerUserId") ~= player.UserId then return end
+
+        local capacity = Capacity.get(player)
+        if capacity >= Capacity.MAX then return end
+
+        local cost = Capacity.upgradeCost(capacity)
+        local money = player:FindFirstChild("MoneyAmount")
+
+        if not money then return end
+
+        if money.Value < cost then
+            task.spawn(flashPart, part, Color3.fromRGB(220, 60, 60))
+            return
+        end
+
+        money.Value -= cost
+        player:SetAttribute("PetCapacity", capacity + 1)
+
+        refreshLabel(base)
+        task.spawn(flashPart, part, Color3.fromRGB(70, 220, 100))
+    end)
+
+    refreshLabel(base)
+end
+
+local function setupBase(base)
+    for _, object in ipairs(base:GetDescendants()) do
+        if object:IsA("BasePart") then
+            local cleaned = (object.Name:gsub("%s+", "")):lower()
+
+            if cleaned == UPGRADE_PART_NAME:lower() then
+                setupUpgradePart(base, object)
+                break
+            end
+        end
+    end
+end
+
+for _, base in ipairs(BasesFolder:GetChildren()) do
+    setupBase(base)
+end
+
+BasesFolder.ChildAdded:Connect(setupBase)
+
+-- keep the labels up to date (placed pets, new owner, capacity changes)
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+
+        for base in pairs(labels) do
+            refreshLabel(base)
+        end
+    end
+end)
+]]></ProtectedString></Properties></Item></Item><Item class="Model" referent="RBX25"><Properties><string name="Name">3 Put in ReplicatedStorage</string></Properties><Item class="ModuleScript" referent="RBX21"><Properties><string name="Name">GuiHelpers</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local NumberFormat = require(ReplicatedStorage:WaitForChild("NumberFormat"))
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local Helpers = {}
+
+local panels = {}
+local panelOpen = {}
+local animatedButtons = {}
+
+-- Finds a GUI object by name anywhere inside your PlayerGui
+function Helpers.find(name)
+    return playerGui:FindFirstChild(name, true)
+end
+
+-- Waits for your GUI to load (up to 5 seconds)
+function Helpers.waitForGui()
+    for _ = 1, 50 do
+        if Helpers.find("MoneyLabel") or Helpers.find("PetsButton") or Helpers.find("EggsButton") then
+            return
+        end
+        task.wait(0.1)
+    end
+end
+
+-- 1000 -> 1K, 1500000 -> 1.5M ... up to Dc (decillion)
+function Helpers.formatNumber(n)
+    return NumberFormat.format(n)
+end
+
+function Helpers.getScale(object, name)
+    local scale = object:FindFirstChild(name)
+
+    if not scale then
+        scale = Instance.new("UIScale")
+        scale.Name = name
+        scale.Parent = object
+    end
+
+    return scale
+end
+
+-- Hover / press animation for a button
+function Helpers.addPressAnimation(button)
+    if animatedButtons[button] then return end
+    animatedButtons[button] = true
+
+    local scale = Helpers.getScale(button, "PressScale")
+
+    button.MouseEnter:Connect(function()
+        TweenService:Create(scale, FAST, {Scale = 1.08}):Play()
+    end)
+
+    button.MouseLeave:Connect(function()
+        TweenService:Create(scale, FAST, {Scale = 1}):Play()
+    end)
+
+    button.MouseButton1Down:Connect(function()
+        TweenService:Create(scale, FAST, {Scale = 0.92}):Play()
+    end)
+
+    button.MouseButton1Up:Connect(function()
+        TweenService:Create(scale, FAST, {Scale = 1.08}):Play()
+    end)
+end
+
+-- Finds a button by name, adds the animation and connects the click
+function Helpers.hookButton(name, callback)
+    local button = Helpers.find(name)
+
+    if not button or not button:IsA("GuiButton") then
+        warn("GuiHelpers: button not found: " .. name)
+        return nil
+    end
+
+    Helpers.addPressAnimation(button)
+
+    if callback then
+        button.Activated:Connect(callback)
+    end
+
+    return button
+end
+
+function Helpers.closePanel(frame)
+    if not panelOpen[frame] then return end
+    panelOpen[frame] = false
+
+    local scale = Helpers.getScale(frame, "PanelScale")
+    local tween = TweenService:Create(
+        scale,
+        TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.In),
+        {Scale = 0}
+    )
+
+    tween:Play()
+    tween.Completed:Connect(function()
+        if not panelOpen[frame] then
+            frame.Visible = false
+        end
+    end)
+end
+
+-- Opens a frame (and closes the other frames), or closes it if already open
+function Helpers.togglePanel(frame)
+    if panelOpen[frame] then
+        Helpers.closePanel(frame)
+        return
+    end
+
+    for _, other in ipairs(panels) do
+        Helpers.closePanel(other)
+    end
+
+    panelOpen[frame] = true
+
+    local scale = Helpers.getScale(frame, "PanelScale")
+    scale.Scale = 0
+    frame.Visible = true
+
+    TweenService:Create(
+        scale,
+        TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+        {Scale = 1}
+    ):Play()
+end
+
+-- Registers a frame by name (hidden at start, CloseButton inside it closes it)
+function Helpers.setupPanel(name)
+    local frame = Helpers.find(name)
+
+    if not frame or not frame:IsA("GuiObject") then
+        warn("GuiHelpers: frame not found: " .. name)
+        return nil
+    end
+
+    frame.Visible = false
+    panelOpen[frame] = false
+    table.insert(panels, frame)
+
+    local close = frame:FindFirstChild("CloseButton", true)
+
+    if close and close:IsA("GuiButton") then
+        Helpers.addPressAnimation(close)
+
+        close.Activated:Connect(function()
+            Helpers.closePanel(frame)
+        end)
+    end
+
+    return frame
+end
+
+return Helpers
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX22"><Properties><string name="Name">NumberFormat</string><ProtectedString name="Source"><![CDATA[local NumberFormat = {}
+
+-- K = thousand, M = million, B = billion, T = trillion, Qa = quadrillion,
+-- Qi = quintillion, Sx = sextillion, Sp = septillion, Oc = octillion,
+-- No = nonillion, Dc = decillion
+local SUFFIXES = {"", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc"}
+
+-- Money can not go above this (999Dc)
+NumberFormat.MAX_MONEY = 999e33
+
+local function trimZeros(text)
+    if string.find(text, ".", 1, true) then
+        text = string.gsub(text, "0+$", "")
+        text = string.gsub(text, "%.$", "")
+    end
+
+    return text
+end
+
+-- 1000 -> "1K", 1500 -> "1.5K", 2500000 -> "2.5M", 1e33 -> "1Dc"
+function NumberFormat.format(value)
+    value = tonumber(value) or 0
+
+    if value ~= value then
+        return "0"
+    end
+
+    local sign = ""
+
+    if value < 0 then
+        sign = "-"
+        value = -value
+    end
+
+    if value == math.huge then
+        return sign .. "MAX"
+    end
+
+    if value < 1000 then
+        return sign .. tostring(math.floor(value))
+    end
+
+    local index = 0
+
+    while value >= 1000 and index < #SUFFIXES - 1 do
+        value = value / 1000
+        index += 1
+    end
+
+    local decimals = 0
+
+    if value < 10 then
+        decimals = 2
+    elseif value < 100 then
+        decimals = 1
+    end
+
+    local text = trimZeros(string.format("%." .. decimals .. "f", value))
+
+    -- rounding can give 1000 (example 999.9K), so move up one suffix
+    if tonumber(text) >= 1000 and index < #SUFFIXES - 1 then
+        text = "1"
+        index += 1
+    end
+
+    return sign .. text .. SUFFIXES[index + 1]
+end
+
+return NumberFormat
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX23"><Properties><string name="Name">PlaceRaycast</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+
+local PLACEMENT_PART_NAME = "pet&eggplacement" -- spaces and capitals are ignored
+
+local PlaceRaycast = {}
+
+function PlaceRaycast.isPlacement(part)
+    if not part or not part:IsA("BasePart") then
+        return false
+    end
+
+    return (part.Name:gsub("%s+", "")):lower() == PLACEMENT_PART_NAME
+end
+
+-- Returns the placed egg/pet model that this instance belongs to
+local function getPlacedAncestor(instance)
+    local current = instance
+
+    while current and current ~= workspace do
+        if current:GetAttribute("PlacedItem") then
+            return current
+        end
+        current = current.Parent
+    end
+
+    return nil
+end
+
+-- Finds what the player clicked, looking through already placed eggs/pets
+-- Returns a table with Instance and Position (or nil)
+function PlaceRaycast.getClickResult()
+    local camera = workspace.CurrentCamera
+    local unitRay = camera:ScreenPointToRay(mouse.X, mouse.Y)
+    local ray = Ray.new(unitRay.Origin, unitRay.Direction * 500)
+
+    local ignore = {}
+
+    if player.Character then
+        table.insert(ignore, player.Character)
+    end
+
+    for _ = 1, 8 do
+        local hit, position = workspace:FindPartOnRayWithIgnoreList(ray, ignore)
+
+        if not hit then
+            return nil
+        end
+
+        local placed = getPlacedAncestor(hit)
+
+        if placed then
+            table.insert(ignore, placed)
+        else
+            return {
+                Instance = hit,
+                Position = position,
+            }
+        end
+    end
+
+    return nil
+end
+
+return PlaceRaycast
+]]></ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX24"><Properties><string name="Name">SoundIds</string><ProtectedString name="Source"><![CDATA[-- Sound ids for the game. Replace any of them with your own "rbxassetid://123456" sound.
+-- (These are built-in Roblox sounds so you hear something right away.)
+return {
+    Buy = "rbxasset://sounds/electronicpingshort.wav",
+    Drop = "rbxasset://sounds/snap.mp3",
+    Hatch = "rbxasset://sounds/victory.wav",
+    Reward = "rbxasset://sounds/electronicpingshort.wav",
+    Rebirth = "rbxasset://sounds/victory.wav",
+    Event = "rbxasset://sounds/bass.mp3",
+}
+]]></ProtectedString></Properties></Item></Item><Item class="Model" referent="RBX40"><Properties><string name="Name">4 Put in StarterPlayerScripts</string></Properties><Item class="LocalScript" referent="RBX26"><Properties><string name="Name">BaseGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+
+local player = Players.LocalPlayer
+local basesFolder = workspace:WaitForChild("Bases")
+
+local SECONDS_PER_DAY = 86400
+local PADDING = 15 -- extra studs around the base that still count as "on the base"
+
+Helpers.waitForGui()
+
+local label = Helpers.find("DailyEarningsLabel")
+
+if not label then
+    warn("BaseGui: DailyEarningsLabel not found")
+    return
+end
+
+label.Visible = false
+local popScale = Helpers.getScale(label, "PopScale")
+
+-- Measures the base area (top view) from all its parts
+local function getBounds(base)
+    local minX, maxX, minZ, maxZ
+
+    for _, object in ipairs(base:GetDescendants()) do
+        if object:IsA("BasePart") then
+            local position = object.Position
+            local half = object.Size.Magnitude / 2
+
+            minX = math.min(minX or position.X - half, position.X - half)
+            maxX = math.max(maxX or position.X + half, position.X + half)
+            minZ = math.min(minZ or position.Z - half, position.Z - half)
+            maxZ = math.max(maxZ or position.Z + half, position.Z + half)
+        end
+    end
+
+    if not minX then return nil end
+
+    return {MinX = minX, MaxX = maxX, MinZ = minZ, MaxZ = maxZ}
+end
+
+local currentBase
+local bounds
+local lastBoundsCheck = 0
+local showing = false
+
+local function setShowing(value)
+    if value == showing then return end
+    showing = value
+
+    if value then
+        popScale.Scale = 0
+        label.Visible = true
+
+        TweenService:Create(
+            popScale,
+            TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+            {Scale = 1}
+        ):Play()
+    else
+        local tween = TweenService:Create(
+            popScale,
+            TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.In),
+            {Scale = 0}
+        )
+
+        tween:Play()
+        tween.Completed:Connect(function()
+            if not showing then
+                label.Visible = false
+            end
+        end)
+    end
+end
+
+while true do
+    task.wait(0.3)
+
+    local baseName = player:GetAttribute("BaseName")
+    local base = baseName and basesFolder:FindFirstChild(baseName)
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+
+    local inside = false
+
+    if base and root then
+        -- remeasure the base when it changes, and every few seconds
+        if base ~= currentBase or os.clock() - lastBoundsCheck > 5 then
+            currentBase = base
+            bounds = getBounds(base)
+            lastBoundsCheck = os.clock()
+        end
+
+        if bounds then
+            local position = root.Position
+
+            inside = position.X >= bounds.MinX - PADDING
+                and position.X <= bounds.MaxX + PADDING
+                and position.Z >= bounds.MinZ - PADDING
+                and position.Z <= bounds.MaxZ + PADDING
+        end
+    end
+
+    if inside then
+        local income = player:GetAttribute("IncomePerSecond") or 0
+        label.Text = "Earning $" .. Helpers.formatNumber(income * SECONDS_PER_DAY) .. " / day"
+    end
+
+    setShowing(inside)
+end
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX27"><Properties><string name="Name">BoostGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+
+local player = Players.LocalPlayer
+
+Helpers.waitForGui()
+
+-- YOUR GUI (all optional text labels):
+--   MoneyBoostLabel  shows "2x Money  09:12" while your money boost is active (hidden otherwise)
+--   LuckBoostLabel   shows "2x Luck  04:30" while your luck boost is active
+--   EventLabel       shows the running world events (Lucky Hour, Money Rain, Golden Rush)
+--   MultiplierLabel  shows your total Money/s multiplier, example "Money x3"
+local moneyBoostLabel = Helpers.find("MoneyBoostLabel")
+local luckBoostLabel = Helpers.find("LuckBoostLabel")
+local eventLabel = Helpers.find("EventLabel")
+local multiplierLabel = Helpers.find("MultiplierLabel")
+
+local function timeText(seconds)
+    seconds = math.max(0, math.ceil(seconds))
+    return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+local function show(label, text)
+    if not label then return end
+
+    label.Visible = text ~= nil
+
+    if text then
+        label.Text = text
+    end
+end
+
+while true do
+    local now = workspace:GetServerTimeNow()
+
+    local moneyLeft = (player:GetAttribute("MoneyBoostEnd") or 0) - now
+    local luckLeft = (player:GetAttribute("LuckBoostEnd") or 0) - now
+
+    show(moneyBoostLabel, moneyLeft > 0 and ("2x Money  " .. timeText(moneyLeft)) or nil)
+    show(luckBoostLabel, luckLeft > 0 and ("2x Luck  " .. timeText(luckLeft)) or nil)
+
+    local lines = {}
+    local rain = (workspace:GetAttribute("MoneyRainEnd") or 0) - now
+    local lucky = (workspace:GetAttribute("LuckyHourEnd") or 0) - now
+    local golden = (workspace:GetAttribute("GoldenRushEnd") or 0) - now
+
+    if lucky > 0 then table.insert(lines, "Lucky Hour " .. timeText(lucky)) end
+    if rain > 0 then table.insert(lines, "Money Rain " .. timeText(rain)) end
+    if golden > 0 then table.insert(lines, "Golden Rush " .. timeText(golden)) end
+
+    show(eventLabel, #lines > 0 and table.concat(lines, "   |   ") or nil)
+
+    if multiplierLabel then
+        local mult = player:GetAttribute("RebirthMult") or 1
+
+        if moneyLeft > 0 then mult *= 2 end
+        if rain > 0 then mult *= 2 end
+
+        multiplierLabel.Text = "Money x" .. (math.floor(mult * 100 + 0.5) / 100)
+    end
+
+    task.wait(0.5)
+end
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX28"><Properties><string name="Name">DailyGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local ClaimDaily = ReplicatedStorage:WaitForChild("FeatureRemotes"):WaitForChild("ClaimDaily")
+
+local player = Players.LocalPlayer
+
+Helpers.waitForGui()
+
+-- YOUR GUI: DailyButton (opens it), DailyFrame (window, with CloseButton), ClaimButton,
+-- StreakLabel, RewardLabel, TimerLabel, and (optional) DailyDot = a red dot on DailyButton
+local frame = Helpers.setupPanel("DailyFrame")
+local claimButton = Helpers.find("ClaimButton")
+local streakLabel = Helpers.find("StreakLabel")
+local rewardLabel = Helpers.find("RewardLabel")
+local timerLabel = Helpers.find("TimerLabel")
+local dot = Helpers.find("DailyDot")
+
+Helpers.hookButton("DailyButton", function()
+    if frame then
+        Helpers.togglePanel(frame)
+    end
+end)
+
+Helpers.hookButton("ClaimButton", function()
+    ClaimDaily:FireServer()
+end)
+
+local function secondsText(seconds)
+    seconds = math.max(0, math.floor(seconds))
+    return string.format("%02d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
+end
+
+while true do
+    local now = workspace:GetServerTimeNow()
+    local day = math.floor(now / 86400)
+    local canClaim = (player:GetAttribute("DailyLastClaim") or 0) ~= day
+
+    if claimButton and claimButton:IsA("TextButton") then
+        claimButton.Text = canClaim and "Claim!" or "Claimed"
+    end
+
+    if streakLabel then
+        streakLabel.Text = "Streak: " .. (player:GetAttribute("DailyStreak") or 0) .. " days"
+    end
+
+    if rewardLabel then
+        rewardLabel.Text = (canClaim and "Today: " or "Tomorrow: ") .. (player:GetAttribute("DailyRewardText") or "")
+    end
+
+    if timerLabel then
+        timerLabel.Text = canClaim and "Ready to claim!" or ("Next reward in " .. secondsText((day + 1) * 86400 - now))
+    end
+
+    if dot then
+        dot.Visible = canClaim
+    end
+
+    task.wait(1)
+end
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX29"><Properties><string name="Name">DropGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("EggRemotes")
+local DropEgg = remotes:WaitForChild("DropEgg")
+
+local player = Players.LocalPlayer
+
+local DROP_KEY = Enum.KeyCode.G -- keyboard key to drop the egg
+
+Helpers.waitForGui()
+
+-- Your own button named DropButton (optional, good for phones)
+-- It only shows while the player is carrying an egg
+local dropButton = Helpers.find("DropButton")
+
+if dropButton and dropButton:IsA("GuiButton") then
+    Helpers.addPressAnimation(dropButton)
+
+    dropButton.Activated:Connect(function()
+        DropEgg:FireServer()
+    end)
+else
+    dropButton = nil
+end
+
+local function refresh()
+    if dropButton then
+        dropButton.Visible = player:GetAttribute("CarryingEgg") ~= nil
+    end
+end
+
+player:GetAttributeChangedSignal("CarryingEgg"):Connect(refresh)
+refresh()
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+
+    if input.KeyCode == DROP_KEY and player:GetAttribute("CarryingEgg") ~= nil then
+        DropEgg:FireServer()
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX30"><Properties><string name="Name">EggsGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("PetRemotes")
+
+local player = Players.LocalPlayer
+local basesFolder = workspace:WaitForChild("Bases")
+
+Helpers.waitForGui()
+
+local eggsFrame = Helpers.setupPanel("EggsFrame")
+local eggList = Helpers.find("EggList")
+local eggRowTemplate = eggList and eggList:FindFirstChild("EggRowTemplate")
+local hatchAllButton
+
+if eggRowTemplate then
+    eggRowTemplate.Visible = false
+end
+
+if eggList and not eggList:FindFirstChildOfClass("UIListLayout") then
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = eggList
+end
+
+local function setRowText(row, text)
+    if row:IsA("TextLabel") or row:IsA("TextButton") then
+        row.Text = text
+    else
+        local label = row:FindFirstChildWhichIsA("TextLabel", true)
+
+        if label then
+            label.Text = text
+        end
+    end
+end
+
+local function makeRow(text, order)
+    local row
+
+    if eggRowTemplate then
+        row = eggRowTemplate:Clone()
+        row.Visible = true
+    else
+        row = Instance.new("TextLabel")
+        row.Size = UDim2.new(1, -8, 0, 30)
+        row.BackgroundColor3 = Color3.fromRGB(40, 40, 56)
+        row.Font = Enum.Font.Gotham
+        row.TextScaled = true
+        row.TextColor3 = Color3.new(1, 1, 1)
+    end
+
+    row.Name = "EggRow"
+    row.LayoutOrder = order
+    row:SetAttribute("EggRow", true)
+    setRowText(row, text)
+    row.Parent = eggList
+end
+
+local function refreshEggs()
+    if eggList then
+        for _, child in ipairs(eggList:GetChildren()) do
+            if child:GetAttribute("EggRow") then
+                child:Destroy()
+            end
+        end
+    end
+
+    local rows = {}
+    local ready = 0
+
+    for _, object in ipairs(basesFolder:GetDescendants()) do
+        if object:IsA("Model")
+            and object:GetAttribute("PlacedItem")
+            and object:GetAttribute("Kind") == "Egg"
+            and object:GetAttribute("OwnerUserId") == player.UserId then
+
+            local remaining = object:GetAttribute("Remaining") or 0
+
+            if remaining <= 0 then
+                ready += 1
+            end
+
+            table.insert(rows, {
+                Name = object:GetAttribute("ItemName") or "Egg",
+                Remaining = remaining,
+            })
+        end
+    end
+
+    table.sort(rows, function(a, b)
+        return a.Remaining < b.Remaining
+    end)
+
+    if eggList then
+        for index, row in ipairs(rows) do
+            local text
+
+            if row.Remaining <= 0 then
+                text = row.Name .. "  -  READY!"
+            else
+                text = string.format(
+                    "%s  -  %02d:%02d",
+                    row.Name,
+                    math.floor(row.Remaining / 60),
+                    row.Remaining % 60
+                )
+            end
+
+            makeRow(text, index)
+        end
+    end
+
+    if hatchAllButton and hatchAllButton:IsA("TextButton") then
+        hatchAllButton.Text = "Hatch All Eggs (" .. ready .. " ready)"
+    end
+end
+
+Helpers.hookButton("EggsButton", function()
+    if eggsFrame then
+        Helpers.togglePanel(eggsFrame)
+        refreshEggs()
+    end
+end)
+
+hatchAllButton = Helpers.hookButton("HatchAllButton", function()
+    remotes.HatchAll:FireServer()
+end)
+
+-- keep the list and timers updating while the frame is open
+task.spawn(function()
+    while true do
+        if eggsFrame and eggsFrame.Visible then
+            refreshEggs()
+        end
+        task.wait(1)
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX31"><Properties><string name="Name">FusionGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local Fuse = ReplicatedStorage:WaitForChild("FeatureRemotes"):WaitForChild("Fuse")
+
+local player = Players.LocalPlayer
+
+local PETS_NEEDED = 3 -- must match PETS_NEEDED in FusionHandler
+
+Helpers.waitForGui()
+
+-- YOUR GUI: FuseButton (button) and FuseLabel (optional text that explains what will happen)
+-- Hold a pet, then tap FuseButton to fuse 3 of the same pet into a Mega pet.
+local label = Helpers.find("FuseLabel")
+
+Helpers.hookButton("FuseButton", function()
+    Fuse:FireServer()
+end)
+
+local function petsOf(container, list)
+    if not container then return end
+
+    for _, child in ipairs(container:GetChildren()) do
+        if child:IsA("Tool") and child:GetAttribute("Kind") == "Pet" then
+            table.insert(list, child)
+        end
+    end
+end
+
+while true do
+    if label then
+        local character = player.Character
+        local held = character and character:FindFirstChildOfClass("Tool")
+
+        if not held or held:GetAttribute("Kind") ~= "Pet" then
+            label.Text = "Hold a pet to fuse"
+        else
+            local name = held:GetAttribute("ItemName") or "Pet"
+
+            if string.sub(name, 1, 5) == "Mega " then
+                label.Text = name .. " is already a Mega pet"
+            else
+                local pets = {}
+                petsOf(player:FindFirstChildOfClass("Backpack"), pets)
+                petsOf(character, pets)
+
+                local count = 0
+
+                for _, pet in ipairs(pets) do
+                    if pet:GetAttribute("ItemName") == name then
+                        count += 1
+                    end
+                end
+
+                label.Text = string.format("Fuse %s -> Mega %s  (%d/%d)", name, name, math.min(count, PETS_NEEDED), PETS_NEEDED)
+            end
+        end
+    end
+
+    task.wait(0.5)
+end
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX32"><Properties><string name="Name">MoneyGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+
+local player = Players.LocalPlayer
+local money = player:WaitForChild("MoneyAmount")
+
+Helpers.waitForGui()
+
+local moneyLabel = Helpers.find("MoneyLabel")
+local incomeLabel = Helpers.find("IncomeLabel")
+
+if moneyLabel then
+    local popScale = Helpers.getScale(moneyLabel, "PopScale")
+
+    local function refreshMoney()
+        moneyLabel.Text = "$" .. Helpers.formatNumber(money.Value)
+
+        popScale.Scale = 1.12
+        TweenService:Create(
+            popScale,
+            TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+            {Scale = 1}
+        ):Play()
+    end
+
+    money.Changed:Connect(refreshMoney)
+    moneyLabel.Text = "$" .. Helpers.formatNumber(money.Value)
+else
+    warn("MoneyGui: MoneyLabel not found")
+end
+
+local function refreshIncome()
+    if incomeLabel then
+        incomeLabel.Text = "+$" .. Helpers.formatNumber(player:GetAttribute("IncomePerSecond") or 0) .. "/s"
+    end
+end
+
+player:GetAttributeChangedSignal("IncomePerSecond"):Connect(refreshIncome)
+refreshIncome()
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX33"><Properties><string name="Name">NoticeGui</string><ProtectedString name="Source"><![CDATA[local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("EggRemotes")
+local Notice = remotes:WaitForChild("Notice")
+
+Helpers.waitForGui()
+
+-- Your own TextLabel named NoticeLabel (shows messages like "Not enough money!")
+local label = Helpers.find("NoticeLabel")
+
+if label then
+    label.Visible = false
+end
+
+local token = 0
+
+Notice.OnClientEvent:Connect(function(message)
+    if not label then return end
+
+    token += 1
+    local mine = token
+
+    label.Text = message
+
+    local scale = Helpers.getScale(label, "PanelScale")
+    scale.Scale = 0
+    label.Visible = true
+
+    TweenService:Create(
+        scale,
+        TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+        {Scale = 1}
+    ):Play()
+
+    task.wait(2.5)
+
+    if mine ~= token then return end
+
+    local tween = TweenService:Create(
+        scale,
+        TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.In),
+        {Scale = 0}
+    )
+
+    tween:Play()
+    tween.Completed:Wait()
+
+    if mine == token then
+        label.Visible = false
+    end
+end)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX34"><Properties><string name="Name">OfflineGui</string><ProtectedString name="Source"><![CDATA[local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("PetRemotes")
+local OfflineEarnings = remotes:WaitForChild("OfflineEarnings")
+
+Helpers.waitForGui()
+
+local label = Helpers.find("OfflineLabel")
+
+if label then
+    label.Visible = false
+end
+
+local function formatDuration(seconds)
+    local hours = math.floor(seconds / 3600)
+    local minutes = math.floor((seconds % 3600) / 60)
+
+    if hours > 0 then
+        return hours .. "h " .. minutes .. "m"
+    end
+
+    return minutes .. "m"
+end
+
+OfflineEarnings.OnClientEvent:Connect(function(amount, seconds)
+    if not label then return end
+
+    label.Text = "Welcome back! You earned $" .. Helpers.formatNumber(amount)
+        .. " while away (" .. formatDuration(seconds) .. ")"
+
+    local scale = Helpers.getScale(label, "PanelScale")
+    scale.Scale = 0
+    label.Visible = true
+
+    TweenService:Create(
+        scale,
+        TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+        {Scale = 1}
+    ):Play()
+
+    task.wait(6)
+
+    local tween = TweenService:Create(
+        scale,
+        TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.In),
+        {Scale = 0}
+    )
+
+    tween:Play()
+    tween.Completed:Wait()
+    label.Visible = false
+end)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX35"><Properties><string name="Name">PetsGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local remotes = ReplicatedStorage:WaitForChild("PetRemotes")
+
+local player = Players.LocalPlayer
+
+Helpers.waitForGui()
+
+local petsFrame = Helpers.setupPanel("PetsFrame")
+
+Helpers.hookButton("PetsButton", function()
+    if petsFrame then
+        Helpers.togglePanel(petsFrame)
+    end
+end)
+
+Helpers.hookButton("EquipBestButton", function()
+    remotes.EquipBest:FireServer()
+end)
+
+Helpers.hookButton("UnequipAllButton", function()
+    remotes.UnequipAll:FireServer()
+end)
+
+-- CAPACITY LABEL: shows placed pets / capacity, example 1/3
+local capacityLabel = Helpers.find("CapacityLabel")
+
+if capacityLabel then
+    local function refreshCapacity()
+        local placed = player:GetAttribute("PlacedPets") or 0
+        local capacity = player:GetAttribute("PetCapacity") or 3
+        capacityLabel.Text = placed .. "/" .. capacity
+    end
+
+    player:GetAttributeChangedSignal("PlacedPets"):Connect(refreshCapacity)
+    player:GetAttributeChangedSignal("PetCapacity"):Connect(refreshCapacity)
+    refreshCapacity()
+else
+    warn("PetsGui: CapacityLabel not found")
+end
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX36"><Properties><string name="Name">PlaceClient</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local PlaceRaycast = require(ReplicatedStorage:WaitForChild("PlaceRaycast"))
+
+local player = Players.LocalPlayer
+local remotes = ReplicatedStorage:WaitForChild("PetRemotes")
+local PlaceItem = remotes:WaitForChild("PlaceItem")
+
+local hooked = {}
+
+local function hookTool(tool)
+    if hooked[tool] then return end
+    if not tool:IsA("Tool") or not tool:GetAttribute("Kind") then return end
+
+    hooked[tool] = true
+
+    tool.Activated:Connect(function()
+        local result = PlaceRaycast.getClickResult()
+
+        if result and PlaceRaycast.isPlacement(result.Instance) then
+            PlaceItem:FireServer(result.Instance, result.Position)
+        end
+    end)
+
+    tool.AncestryChanged:Connect(function(_, parent)
+        if not parent then
+            hooked[tool] = nil
+        end
+    end)
+end
+
+local function hookCharacter(character)
+    for _, child in ipairs(character:GetChildren()) do
+        hookTool(child)
+    end
+
+    character.ChildAdded:Connect(hookTool)
+end
+
+if player.Character then
+    hookCharacter(player.Character)
+end
+
+player.CharacterAdded:Connect(hookCharacter)
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX37"><Properties><string name="Name">QuestsGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+
+local player = Players.LocalPlayer
+
+Helpers.waitForGui()
+
+-- YOUR GUI: QuestsButton (opens it), QuestsFrame (window, with CloseButton),
+-- QuestList (ScrollingFrame) with a hidden QuestRowTemplate (a TextLabel or a Frame with a TextLabel),
+-- and (optional) QuestTimerLabel = "New quests in 05:12:30"
+local frame = Helpers.setupPanel("QuestsFrame")
+local list = Helpers.find("QuestList")
+local template = list and list:FindFirstChild("QuestRowTemplate")
+local timerLabel = Helpers.find("QuestTimerLabel")
+
+Helpers.hookButton("QuestsButton", function()
+    if frame then
+        Helpers.togglePanel(frame)
+    end
+end)
+
+if template then
+    template.Visible = false
+end
+
+if list and not list:FindFirstChildOfClass("UIListLayout") then
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = list
+end
+
+local function setRowText(row, text)
+    if row:IsA("TextLabel") or row:IsA("TextButton") then
+        row.Text = text
+    else
+        local label = row:FindFirstChildWhichIsA("TextLabel", true)
+
+        if label then
+            label.Text = text
+        end
+    end
+end
+
+local function refresh()
+    if not list then return end
+
+    for _, child in ipairs(list:GetChildren()) do
+        if child:GetAttribute("QuestRow") then
+            child:Destroy()
+        end
+    end
+
+    local ok, quests = pcall(function()
+        return HttpService:JSONDecode(player:GetAttribute("QuestData") or "[]")
+    end)
+
+    if not ok then return end
+
+    for index, quest in ipairs(quests) do
+        local row
+
+        if template then
+            row = template:Clone()
+            row.Visible = true
+        else
+            row = Instance.new("TextLabel")
+            row.Size = UDim2.new(1, -8, 0, 44)
+            row.BackgroundColor3 = Color3.fromRGB(40, 40, 56)
+            row.Font = Enum.Font.GothamBold
+            row.TextScaled = true
+            row.TextColor3 = Color3.new(1, 1, 1)
+        end
+
+        row.Name = "QuestRow"
+        row.LayoutOrder = index
+        row:SetAttribute("QuestRow", true)
+
+        local status = quest.Done and "DONE" or (quest.Progress .. "/" .. quest.Goal)
+        setRowText(row, quest.Text .. "   " .. status .. "   Reward: " .. quest.Reward)
+
+        row.Parent = list
+    end
+end
+
+player:GetAttributeChangedSignal("QuestData"):Connect(refresh)
+refresh()
+
+while true do
+    if timerLabel then
+        local now = workspace:GetServerTimeNow()
+        local left = math.max(0, math.floor((math.floor(now / 86400) + 1) * 86400 - now))
+
+        timerLabel.Text = string.format("New quests in %02d:%02d:%02d", math.floor(left / 3600), math.floor(left / 60) % 60, left % 60)
+    end
+
+    task.wait(1)
+end
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX38"><Properties><string name="Name">RebirthGui</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Helpers = require(ReplicatedStorage:WaitForChild("GuiHelpers"))
+local Rebirth = ReplicatedStorage:WaitForChild("FeatureRemotes"):WaitForChild("Rebirth")
+
+local player = Players.LocalPlayer
+
+Helpers.waitForGui()
+
+-- YOUR GUI: RebirthButton (button), RebirthLabel (text), RebirthCountLabel (optional text)
+local label = Helpers.find("RebirthLabel")
+local countLabel = Helpers.find("RebirthCountLabel")
+
+local confirming = false
+
+local function refresh()
+    local cost = player:GetAttribute("RebirthCost") or 0
+    local mult = player:GetAttribute("RebirthMult") or 1
+    local rebirths = player:GetAttribute("Rebirths") or 0
+
+    if label and not confirming then
+        label.Text = string.format("Rebirth  $%s  (x%s -> x%s)", Helpers.formatNumber(cost), mult, mult + 0.5)
+    end
+
+    if countLabel then
+        countLabel.Text = "Rebirths: " .. rebirths
+    end
+end
+
+local button = Helpers.hookButton("RebirthButton", function()
+    if confirming then
+        confirming = false
+        Rebirth:FireServer()
+        task.defer(refresh)
+        return
+    end
+
+    confirming = true
+
+    if label then
+        label.Text = "Tap again to confirm! (money resets)"
+    end
+
+    task.delay(3, function()
+        confirming = false
+        refresh()
+    end)
+end)
+
+for _, name in ipairs({"RebirthCost", "RebirthMult", "Rebirths"}) do
+    player:GetAttributeChangedSignal(name):Connect(refresh)
+end
+
+refresh()
+]]></ProtectedString></Properties></Item><Item class="LocalScript" referent="RBX39"><Properties><string name="Name">SoundPlayer</string><ProtectedString name="Source"><![CDATA[local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local SoundService = game:GetService("SoundService")
+local Debris = game:GetService("Debris")
+
+local SoundIds = require(ReplicatedStorage:WaitForChild("SoundIds"))
+local Sfx = ReplicatedStorage:WaitForChild("FeatureRemotes"):WaitForChild("Sfx")
+
+local VOLUME = 0.7
+
+Sfx.OnClientEvent:Connect(function(name)
+    local id = SoundIds[name]
+
+    if not id or id == "" then return end
+
+    local sound = Instance.new("Sound")
+    sound.SoundId = id
+    sound.Volume = VOLUME
+    sound.Parent = SoundService
+    sound:Play()
+
+    Debris:AddItem(sound, 8)
+end)
+]]></ProtectedString></Properties></Item></Item></Item></roblox>
